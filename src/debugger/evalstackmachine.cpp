@@ -216,8 +216,8 @@ HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::stri
     // EvaluateExpression() mutates the shared EvalData (m_evalData) it's
     // called through -- in particular pForcedThisValue -- rather than
     // taking a private copy per call. Save/restore around the loop so a
-    // chained expression evaluated after this one returns (e.g.
-    // `forecast.Where(...).Count()`, once Where exists) doesn't see a
+    // chained expression evaluated after this one returns (e.g. a
+    // trailing .Count() call chained onto this method) doesn't see a
     // stale forced-this left over from the last element iterated here.
     ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
 
@@ -227,11 +227,12 @@ HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::stri
         // derived from it, it stays valid across func-evals) fresh each
         // iteration instead of reusing trArrayValue from before the loop:
         // evaluating the lambda body below invokes a real func-eval
-        // (property getters, e.g. a record's auto-generated TemperatureC
-        // getter, aren't fields -- accessing one is a method call), and
-        // that can neuter values obtained before it, including the array
-        // value itself, not just its individual elements. Same reason
-        // Evaluator::WalkMembers's own field-getter callbacks re-acquire
+        // (property getters, e.g. an auto-generated getter for a record's
+        // primary-constructor property, aren't fields -- accessing one is
+        // a method call), and that can neuter values obtained before it,
+        // including the array value itself, not just its individual
+        // elements. Same reason Evaluator::WalkMembers's own field-getter
+        // callbacks re-acquire
         // from their input pointer on every iteration instead of reusing
         // one obtained before an earlier eval in the same walk.
         ToRelease<ICorDebugValue> trDerefReceiverIter;
@@ -558,6 +559,66 @@ HRESULT CopyValue(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, CorEleme
     return E_NOTIMPL;
 }
 
+// ICorDebugEval2::NewParameterizedArray's func-eval result needs
+// *reference* dereferencing to reach the actual array object, but not the
+// value-type *unboxing* the general-purpose DereferenceAndUnboxValue
+// (evalhelpers.cpp) also does -- that function is used in ~15 other
+// places for genuine scalar unboxing (e.g. reading a boxed primitive),
+// and there's no reason to assume its unboxing behavior is wrong there
+// just because it's not what's wanted for resolving an array func-eval
+// result specifically. Follows ICorDebugReferenceValue only, stopping at
+// the first non-reference value reached -- for a real array reference
+// that's exactly the array object.
+//
+// This alone doesn't guarantee the result actually *is* an array, though:
+// confirmed live, NewParameterizedArray can fail internally (as a thrown
+// exception inside the debuggee, not a failed HRESULT -- from
+// EvalWaiter::WaitEvalResult's perspective the eval genuinely completed,
+// just by throwing rather than returning normally, so it reports S_OK
+// either way) for certain non-primitive value-type element types; root
+// cause not chased further into CoreCLR/ICorDebug internals. Callers must
+// still verify the dereferenced result actually exposes
+// ICorDebugArrayValue before trusting it -- see the two call sites below.
+HRESULT DereferenceArrayEvalResult(ICorDebugValue *pValue, ICorDebugValue **ppOutputValue, BOOL *pIsNull)
+{
+    *ppOutputValue = nullptr;
+    if (pIsNull != nullptr)
+    {
+        *pIsNull = FALSE;
+    }
+
+    pValue->AddRef();
+    ToRelease<ICorDebugValue> trCurrentValue(pValue);
+    HRESULT Status = S_OK;
+
+    while (true)
+    {
+        ToRelease<ICorDebugReferenceValue> trReferenceValue;
+        if (FAILED(trCurrentValue->QueryInterface(IID_ICorDebugReferenceValue, reinterpret_cast<void **>(&trReferenceValue))))
+        {
+            break;
+        }
+
+        BOOL isNull = FALSE;
+        IfFailRet(trReferenceValue->IsNull(&isNull));
+        if (isNull == TRUE)
+        {
+            if (pIsNull != nullptr)
+            {
+                *pIsNull = TRUE;
+            }
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDereferencedValue;
+        IfFailRet(trReferenceValue->Dereference(&trDereferencedValue));
+        trCurrentValue = trDereferencedValue.Detach();
+    }
+
+    *ppOutputValue = trCurrentValue.Detach();
+    return S_OK;
+}
+
 // Where, alongside EvaluateLinqPredicateMethod above (same lambda-argument
 // dispatch, same per-element re-evaluation of the lambda body). Unlike
 // Any/All/Count/First, the result isn't a scalar -- it's a new sequence,
@@ -695,20 +756,30 @@ HRESULT EvaluateLinqWhereMethod(const std::string &lambdaBody, ICorDebugValue *p
     // The func-eval result is an object reference, same as any other
     // reference-typed func-eval result (e.g. a receiver identifier before
     // DereferenceAndUnboxValue at the top of this function) -- it doesn't
-    // expose ICorDebugArrayValue directly until dereferenced. Confirmed
-    // live: QI'ing IID_ICorDebugArrayValue straight off trNewArrayValue
-    // fails with E_NOINTERFACE (0x80004002).
+    // expose ICorDebugArrayValue directly until dereferenced. Uses the
+    // narrower DereferenceArrayEvalResult (reference-only, no unboxing)
+    // rather than the general DereferenceAndUnboxValue -- see that
+    // function's comment above for why.
     ToRelease<ICorDebugValue> trDerefNewArrayValue;
     BOOL isNullNewArray = FALSE;
-    IfFailRet(DereferenceAndUnboxValue(trNewArrayValue, &trDerefNewArrayValue, &isNullNewArray));
+    IfFailRet(DereferenceArrayEvalResult(trNewArrayValue, &trDerefNewArrayValue, &isNullNewArray));
     if (isNullNewArray == TRUE || trDerefNewArrayValue == nullptr)
     {
         output = "error: failed to create the result array";
         return E_UNEXPECTED;
     }
 
+    // See DereferenceArrayEvalResult's comment above: array creation for
+    // a non-primitive value-type element type can fail internally in a
+    // way that still reports eval success, so this can't be assumed to
+    // always succeed just because everything up to here did.
     ToRelease<ICorDebugArrayValue> trNewArray;
-    IfFailRet(trDerefNewArrayValue->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArray)));
+    if (FAILED(trDerefNewArrayValue->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArray))))
+    {
+        output = "error: 'Where' with a lambda argument could not create the result array for this "
+                 "element type (this can happen for non-primitive value types)";
+        return E_NOTIMPL;
+    }
 
     // Single fresh re-dereference here (not per-iteration like the
     // predicate loop above): nothing in this loop -- GetElementAtPosition,
@@ -749,9 +820,9 @@ HRESULT EvaluateLinqWhereMethod(const std::string &lambdaBody, ICorDebugValue *p
 // Select, alongside EvaluateLinqWhereMethod above. Unlike Where, every
 // source element produces a destination element (no filtering, same
 // length in and out), and -- the harder part -- the destination element
-// type is the lambda body's *projection* type (e.g. `x => x.Summary`
-// projects WeatherForecast[] to string[]), not the source array's own
-// element type Where reuses.
+// type is the lambda body's *projection* type (e.g. a lambda body that
+// reads a string-typed member projects a class-element array to a
+// string[]), not the source array's own element type Where reuses.
 //
 // There's no static type system here to ask "what does this lambda body
 // return" without evaluating it, so that type is discovered by evaluating
@@ -771,7 +842,7 @@ HRESULT EvaluateLinqWhereMethod(const std::string &lambdaBody, ICorDebugValue *p
 // The fill loop itself re-dereferences *two* previously-obtained values
 // fresh every iteration, not just the receiver like Where's predicate
 // loop does: the destination array too, via the same
-// DereferenceAndUnboxValue(trNewArrayValue, ...) pattern used once
+// DereferenceArrayEvalResult(trNewArrayValue, ...) pattern used once
 // (outside any loop) in EvaluateLinqWhereMethod -- there, safe to do
 // only once because nothing between that point and the copy loop is a
 // func-eval; here, the projection is evaluated (a func-eval) once per
@@ -856,8 +927,11 @@ HRESULT EvaluateLinqSelectMethod(const std::string &lambdaBody, ICorDebugValue *
     ToRelease<ICorDebugValue> trNewArrayValue;
     IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trElementType, cElements, &trNewArrayValue));
 
-    // See EvaluateLinqWhereMethod for why the func-eval result needs
-    // dereferencing before it exposes ICorDebugArrayValue.
+    // See DereferenceArrayEvalResult's comment (above EvaluateLinqWhereMethod)
+    // for why the func-eval result needs reference-only dereferencing here,
+    // not the general DereferenceAndUnboxValue -- unlike EvaluateLinqWhereMethod,
+    // which only needs this once outside its loop, Select needs it fresh on
+    // every iteration (see this function's own comment above for why).
     for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
     {
         ToRelease<ICorDebugValue> trDerefReceiverIter;
@@ -894,16 +968,24 @@ HRESULT EvaluateLinqSelectMethod(const std::string &lambdaBody, ICorDebugValue *
 
         ToRelease<ICorDebugValue> trDerefNewArrayIter;
         BOOL isNullNewArrayIter = FALSE;
-        if (FAILED(Status = DereferenceAndUnboxValue(trNewArrayValue, &trDerefNewArrayIter, &isNullNewArrayIter)) ||
+        if (FAILED(Status = DereferenceArrayEvalResult(trNewArrayValue, &trDerefNewArrayIter, &isNullNewArrayIter)) ||
             isNullNewArrayIter == TRUE || trDerefNewArrayIter == nullptr)
         {
             output = "error: failed to access the result array";
             Status = E_UNEXPECTED;
             break;
         }
+        // See DereferenceArrayEvalResult's comment above EvaluateLinqWhereMethod:
+        // array creation for a non-primitive value-type element type can
+        // fail internally in a way that still reports eval success, so
+        // this can't be assumed to always succeed just because everything
+        // up to here did.
         ToRelease<ICorDebugArrayValue> trNewArrayIter;
         if (FAILED(Status = trDerefNewArrayIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArrayIter))))
         {
+            output = "error: 'Select' with a lambda argument could not create the result array for "
+                     "this element type (this can happen for non-primitive value types)";
+            Status = E_NOTIMPL;
             break;
         }
 

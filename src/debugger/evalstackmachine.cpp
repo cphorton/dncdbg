@@ -138,9 +138,9 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
     return S_OK;
 }
 
-// Handles Any/All/Count/First/Where/Select when called with a single
-// lambda argument (see the lambda_expression parser handler and the
-// LambdaExpression stack-entry marker above) instead of the normal
+// Handles Any/All/Count/First/Where/Select/SelectMany when called with a
+// single lambda argument (see the lambda_expression parser handler and
+// the LambdaExpression stack-entry marker above) instead of the normal
 // WalkMethods/WalkExtensionMethods dispatch in InvocationExpression, which
 // can't work here -- there's no real .NET delegate to func-eval against.
 // Iterates the receiver array's elements (the same ICorDebugArrayValue
@@ -158,15 +158,15 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
 // QuickWatch expression into hundreds of chances to hit that.
 constexpr uint32_t kMaxLambdaMethodElements = 200;
 
-// SelectMany/OrderBy/GroupBy/etc aren't handled here yet -- Where and
-// Select (see EvaluateLinqWhereMethod/EvaluateLinqSelectMethod below)
-// prove the "materialize a new array via
-// ICorDebugEval2::NewParameterizedArray" mechanism works for both a
-// same-typed filter and a differently-typed projection; SelectMany needs
-// the destination to be a *flattened* concatenation of per-element
-// sub-sequences rather than one slot per source element, which is
-// meaningfully more new ground; OrderBy/GroupBy need comparison/grouping
-// semantics beyond a single element type resolved from element 0.
+// OrderBy/GroupBy/etc aren't handled here yet -- Where, Select and
+// SelectMany (see EvaluateLinqWhereMethod/EvaluateLinqSelectMethod/
+// EvaluateLinqSelectManyMethod below) prove the "materialize a new array
+// via ICorDebugEval2::NewParameterizedArray" mechanism works for a
+// same-typed filter, a differently-typed projection, and a flattened
+// concatenation of per-element sub-sequences; OrderBy/GroupBy need
+// comparison/grouping semantics beyond resolving a single element type
+// from one representative element/sub-sequence, which is a different
+// kind of new ground.
 HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::string &lambdaBody,
                                     ICorDebugValue *pReceiver, EvalStackEntry &resultEntry,
                                     std::string &output, EvalData &ed)
@@ -1016,6 +1016,291 @@ HRESULT EvaluateLinqSelectMethod(const std::string &lambdaBody, ICorDebugValue *
     return S_OK;
 }
 
+// SelectMany, alongside EvaluateLinqSelectMethod above. Like Select, the
+// lambda body is evaluated once per source element -- but instead of each
+// evaluation contributing one destination element, each evaluation must
+// itself produce an array (a sub-sequence), and the destination is the
+// flattened concatenation of all of them. Only supports a lambda body
+// that evaluates to something exposing ICorDebugArrayValue, consistent
+// with Where/Select only supporting array receivers, not general
+// IEnumerable.
+//
+// Unlike Select, the total destination length isn't known until every
+// sub-sequence has been evaluated, so the "probe one element, then create
+// the array" trick doesn't directly apply -- this needs two full passes
+// over the source elements instead, both of them real func-eval passes
+// (unlike Where's index-only first pass, which doesn't need to
+// re-evaluate anything in its second pass). Pass 1 evaluates the lambda
+// body for every source element purely to sum up each sub-sequence's
+// length, and -- from the first source element only -- read the
+// sub-sequence array's own element type the same way Where reads it from
+// its receiver. The sub-sequence values themselves are discarded once
+// their count/type is read, for the same reason Select's probe discards
+// its result: they'd be neutered by the next iteration's func-eval
+// anyway, and by the NewArray call below regardless. Pass 2, after the
+// destination array is created from the summed length, re-evaluates the
+// lambda body for every source element *again* and copies each
+// sub-sequence's elements into successive destination slots.
+HRESULT EvaluateLinqSelectManyMethod(const std::string &lambdaBody, ICorDebugValue *pReceiver,
+                                     EvalStackEntry &resultEntry, std::string &output, EvalData &ed)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: 'SelectMany' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+    if (cElements > kMaxLambdaMethodElements)
+    {
+        output = "error: 'SelectMany' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " source elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+    if (cElements == 0)
+    {
+        output = "error: 'SelectMany' with a lambda argument on an empty sequence is not supported "
+                 "(cannot determine the result element type without at least one sub-sequence)";
+        return E_NOTIMPL;
+    }
+
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    ToRelease<ICorDebugType> trElementType;
+    std::vector<uint32_t> subCounts;
+    subCounts.reserve(cElements);
+    uint64_t totalCount = 0;
+
+    // Pass 1: sum sub-sequence lengths and (from the first one) read the
+    // destination element type -- see the function comment above.
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trSrcElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trSrcElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trSubSeq;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trSrcElement.GetPtr(), &trSubSeq, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDerefSubSeq;
+        BOOL isNullSubSeq = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(trSubSeq, &trDerefSubSeq, &isNullSubSeq)) ||
+            isNullSubSeq == TRUE || trDerefSubSeq == nullptr)
+        {
+            output = "error: 'SelectMany' lambda body returned null for element " + std::to_string(i);
+            Status = E_INVALIDARG;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trSubSeqArray;
+        if (FAILED(Status = trDerefSubSeq->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trSubSeqArray))))
+        {
+            output = "error: 'SelectMany' with a lambda argument requires the lambda body to return an array";
+            Status = E_NOTIMPL;
+            break;
+        }
+
+        uint32_t subCount = 0;
+        if (FAILED(Status = trSubSeqArray->GetCount(&subCount)))
+        {
+            break;
+        }
+        subCounts.push_back(subCount);
+        totalCount += subCount;
+
+        if (trElementType == nullptr)
+        {
+            ToRelease<ICorDebugValue2> trSubSeqValue2;
+            if (FAILED(Status = trSubSeqArray->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trSubSeqValue2))))
+            {
+                break;
+            }
+            ToRelease<ICorDebugType> trSubSeqType;
+            if (FAILED(Status = trSubSeqValue2->GetExactType(&trSubSeqType)))
+            {
+                break;
+            }
+            if (FAILED(Status = trSubSeqType->GetFirstTypeParameter(&trElementType)))
+            {
+                break;
+            }
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    if (totalCount > kMaxLambdaMethodElements)
+    {
+        output = "error: 'SelectMany' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " total flattened elements (this would "
+                 "produce " + std::to_string(totalCount) + "); each element costs a real func-eval "
+                 "and a timed-out eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+
+#ifdef BIT64
+    assert(totalCount <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()));
+#endif
+    ToRelease<ICorDebugValue> trNewArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trElementType, static_cast<uint32_t>(totalCount), &trNewArrayValue));
+
+    // Pass 2: re-evaluate every source element's sub-sequence again (see
+    // the function comment above for why) and copy its elements into
+    // successive destination slots.
+    ed.pForcedThisValue = savedForcedThisValue;
+    uint32_t destIndex = 0;
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trSrcElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trSrcElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trSubSeq;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trSrcElement.GetPtr(), &trSubSeq, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDerefSubSeq;
+        BOOL isNullSubSeq = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(trSubSeq, &trDerefSubSeq, &isNullSubSeq)) ||
+            isNullSubSeq == TRUE || trDerefSubSeq == nullptr)
+        {
+            output = "error: 'SelectMany' lambda body returned null for element " + std::to_string(i);
+            Status = E_INVALIDARG;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trSubSeqArray;
+        if (FAILED(Status = trDerefSubSeq->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trSubSeqArray))))
+        {
+            output = "error: 'SelectMany' with a lambda argument requires the lambda body to return an array";
+            Status = E_NOTIMPL;
+            break;
+        }
+
+        // See DereferenceArrayEvalResult's comment above EvaluateLinqWhereMethod
+        // for why this needs the narrower, reference-only dereference (not
+        // DereferenceAndUnboxValue), and why array creation for a
+        // non-primitive value-type element type can fail even though
+        // everything up to here succeeded.
+        ToRelease<ICorDebugValue> trDerefNewArrayIter;
+        BOOL isNullNewArrayIter = FALSE;
+        if (FAILED(Status = DereferenceArrayEvalResult(trNewArrayValue, &trDerefNewArrayIter, &isNullNewArrayIter)) ||
+            isNullNewArrayIter == TRUE || trDerefNewArrayIter == nullptr)
+        {
+            output = "error: failed to access the result array";
+            Status = E_UNEXPECTED;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trNewArrayIter;
+        if (FAILED(Status = trDerefNewArrayIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArrayIter))))
+        {
+            output = "error: 'SelectMany' with a lambda argument could not create the result array "
+                     "for this element type (this can happen for non-primitive value types)";
+            Status = E_NOTIMPL;
+            break;
+        }
+
+        const uint32_t subCount = subCounts.at(i);
+        for (uint32_t j = 0; j < subCount && Status == S_OK; ++j)
+        {
+            ToRelease<ICorDebugValue> trSubElement;
+            if (FAILED(Status = trSubSeqArray->GetElementAtPosition(j, &trSubElement)))
+            {
+                break;
+            }
+
+            ToRelease<ICorDebugValue> trDstElement;
+            if (FAILED(Status = trNewArrayIter->GetElementAtPosition(destIndex, &trDstElement)))
+            {
+                break;
+            }
+
+            CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+            IfFailRet(trSubElement->GetType(&elemTypeSrc));
+            CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+            IfFailRet(trDstElement->GetType(&elemTypeDst));
+
+            if (FAILED(Status = CopyValue(trSubElement, trDstElement, elemTypeSrc, elemTypeDst)))
+            {
+                output = "error: element " + std::to_string(destIndex) +
+                         " has a different type than the first sub-sequence's elements -- SelectMany "
+                         "requires every sub-sequence to contain the same element type";
+                break;
+            }
+
+            ++destIndex;
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    resultEntry.trValue = trNewArrayValue.Detach();
+    return S_OK;
+}
+
 HRESULT ImplicitCast(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, bool srcLiteral, EvalData &ed)
 {
     HRESULT Status = S_OK;
@@ -1534,15 +1819,17 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
     // A lambda argument means this can't be a real method call -- there's
     // no .NET delegate to func-eval against. Only specific methods are
     // recognized for this (see EvaluateLinqPredicateMethod/
-    // EvaluateLinqWhereMethod/EvaluateLinqSelectMethod); anything else is
-    // a clear "not supported" error rather than proceeding into the
-    // normal WalkMethods/WalkExtensionMethods dispatch below, which would
-    // just fail to find a real overload taking a delegate anyway.
+    // EvaluateLinqWhereMethod/EvaluateLinqSelectMethod/
+    // EvaluateLinqSelectManyMethod); anything else is a clear "not
+    // supported" error rather than proceeding into the normal
+    // WalkMethods/WalkExtensionMethods dispatch below, which would just
+    // fail to find a real overload taking a delegate anyway.
     if (std::any_of(lambdaArgs.begin(), lambdaArgs.end(), [](const std::string &s) { return !s.empty(); }))
     {
         if (argCount != 1 || lambdaArgs.at(0).empty())
         {
-            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First/Where/Select";
+            output = "error: lambda expressions are only supported as the single argument to "
+                     "Any/All/Count/First/Where/Select/SelectMany";
             return E_NOTIMPL;
         }
         evalStack.front().ResetEntry();
@@ -1553,6 +1840,10 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
         if (funcName == "Select")
         {
             return EvaluateLinqSelectMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+        }
+        if (funcName == "SelectMany")
+        {
+            return EvaluateLinqSelectManyMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
         }
         return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
     }

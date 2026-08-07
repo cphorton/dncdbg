@@ -19,6 +19,7 @@
 #include <functional>
 #include <iterator>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 #include <utility>
 
@@ -101,6 +102,201 @@ HRESULT CreateNullValue(ICorDebugThread *pThread, ICorDebugValue **ppValue)
     // representing the null object reference. You can use this object to pass null to a function evaluation that has
     // object reference parameters. You cannot set the ICorDebugValue to anything; it always remains null.
     return trEval->CreateValue(ELEMENT_TYPE_CLASS, nullptr, ppValue);
+}
+
+// Mirrors CreateBooleanValue above, for Count()'s int result.
+HRESULT CreateInt32Value(ICorDebugThread *pThread, int32_t value, ICorDebugValue **ppValue)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugEval> trEval;
+    IfFailRet(pThread->CreateEval(&trEval));
+    IfFailRet(trEval->CreateValue(ELEMENT_TYPE_I4, nullptr, ppValue));
+
+    ToRelease<ICorDebugGenericValue> trGenValue;
+    IfFailRet((*ppValue)->QueryInterface(IID_ICorDebugGenericValue, reinterpret_cast<void **>(&trGenValue)));
+    return trGenValue->SetValue(static_cast<void *>(&value));
+}
+
+// Extracts a bool from the (boxed or unboxed) result of evaluating a
+// lambda predicate body.
+HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDeref;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pValue, &trDeref, &isNull));
+    if (isNull == TRUE || trDeref == nullptr)
+    {
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugGenericValue> trGenValue;
+    IfFailRet(trDeref->QueryInterface(IID_ICorDebugGenericValue, reinterpret_cast<void **>(&trGenValue)));
+    uint8_t boolValue = 0;
+    IfFailRet(trGenValue->GetValue(static_cast<void *>(&boolValue)));
+    result = boolValue != 0;
+    return S_OK;
+}
+
+// Handles Any/All/Count/First when called with a single lambda argument
+// (see the lambda_expression parser handler and the LambdaExpression
+// stack-entry marker above) instead of the normal WalkMethods/
+// WalkExtensionMethods dispatch in InvocationExpression, which can't work
+// here -- there's no real .NET delegate to func-eval against. Iterates
+// the receiver array's elements (the same ICorDebugArrayValue walk
+// Evaluator::WalkMembers uses for array display) and re-evaluates the
+// lambda's (already parameter-stripped, see StripLambdaParameterReferences
+// in parser.cpp) body once per element via a recursive EvaluateExpression
+// call with pForcedThisValue bound to that element.
+//
+// Where/Select aren't handled here yet -- they need a new array
+// materialized on the debuggee heap (ICorDebugEval2::NewParameterizedArray,
+// not used anywhere in this codebase yet) rather than a scalar/single-
+// element result, which is meaningfully more new ground; deliberately
+// left for a follow-up once this core per-element mechanism is proven.
+HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::string &lambdaBody,
+                                    ICorDebugValue *pReceiver, EvalStackEntry &resultEntry,
+                                    std::string &output, EvalData &ed)
+{
+    static const std::unordered_set<std::string> supportedMethods{"Any", "All", "Count", "First"};
+    if (supportedMethods.find(funcName) == supportedMethods.end())
+    {
+        output = "error: '" + funcName +
+                 "' with a lambda argument is not supported (only Any/All/Count/First on an array are, for now)";
+        return E_NOTIMPL;
+    }
+
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: '" + funcName + "' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+
+    uint32_t matchCount = 0;
+    bool allTrue = true;
+    bool anyTrue = false;
+    ToRelease<ICorDebugValue> trFirstMatch;
+
+    // EvaluateExpression() mutates the shared EvalData (m_evalData) it's
+    // called through -- in particular pForcedThisValue -- rather than
+    // taking a private copy per call. Save/restore around the loop so a
+    // chained expression evaluated after this one returns (e.g.
+    // `forecast.Where(...).Count()`, once Where exists) doesn't see a
+    // stale forced-this left over from the last element iterated here.
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        // Re-dereference pReceiver (a stable handle -- unlike values
+        // derived from it, it stays valid across func-evals) fresh each
+        // iteration instead of reusing trArrayValue from before the loop:
+        // evaluating the lambda body below invokes a real func-eval
+        // (property getters, e.g. a record's auto-generated TemperatureC
+        // getter, aren't fields -- accessing one is a method call), and
+        // that can neuter values obtained before it, including the array
+        // value itself, not just its individual elements. Same reason
+        // Evaluator::WalkMembers's own field-getter callbacks re-acquire
+        // from their input pointer on every iteration instead of reusing
+        // one obtained before an earlier eval in the same walk.
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trPredicateResult;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trElement.GetPtr(), &trPredicateResult, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        bool predicateValue = false;
+        if (FAILED(Status = ExtractBoolValue(trPredicateResult, predicateValue)))
+        {
+            output = "error: lambda body '" + lambdaBody + "' did not evaluate to a bool";
+            break;
+        }
+
+        if (predicateValue)
+        {
+            ++matchCount;
+            anyTrue = true;
+            if (trFirstMatch == nullptr)
+            {
+                trFirstMatch = trElement.Detach();
+            }
+            if (funcName == "Any" || funcName == "First")
+            {
+                break; // Short-circuit, matches real LINQ semantics.
+            }
+        }
+        else
+        {
+            allTrue = false;
+            if (funcName == "All")
+            {
+                break; // Short-circuit.
+            }
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    if (funcName == "Any")
+    {
+        return CreateBooleanValue(ed.pThread, &resultEntry.trValue, anyTrue);
+    }
+    if (funcName == "All")
+    {
+        return CreateBooleanValue(ed.pThread, &resultEntry.trValue, allTrue);
+    }
+    if (funcName == "Count")
+    {
+        return CreateInt32Value(ed.pThread, static_cast<int32_t>(matchCount), &resultEntry.trValue);
+    }
+    // First
+    if (trFirstMatch == nullptr)
+    {
+        output = "error: Sequence contains no matching element";
+        return E_FAIL;
+    }
+    resultEntry.trValue = trFirstMatch.Detach();
+    return S_OK;
 }
 
 HRESULT GetFrontStackEntryValue(ICorDebugValue **ppResultValue, std::unique_ptr<Evaluator::SetterData> *resultSetterData,
@@ -791,10 +987,22 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
     bool idsEmpty = false;
     bool isInstance = true;
     std::vector<ToRelease<ICorDebugValue>> trArgs(argCount);
+    // Empty string = that argument wasn't a lambda. A lambda argument's
+    // stack entry (see the LambdaExpression handler above) carries no
+    // identifiers/value to resolve -- GetFrontStackEntryValue would just
+    // fail on it -- so it's captured here instead and handled specially
+    // below, once the called method's name is known.
+    std::vector<std::string> lambdaArgs(argCount);
     uint32_t tmpArgCount = argCount;
     while (tmpArgCount > 0)
     {
         tmpArgCount--;
+        if (evalStack.front().isLambda)
+        {
+            lambdaArgs.at(tmpArgCount) = evalStack.front().lambdaBody;
+            evalStack.pop_front();
+            continue;
+        }
         IfFailRet(GetFrontStackEntryValue(&trArgs.at(tmpArgCount), nullptr, evalStack, ed, output));
         evalStack.pop_front();
     }
@@ -842,6 +1050,23 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
     IfFailRet(ed.pEvaluator->ResolveIdentifiers(ed.pThread, ed.frameLevel, pForcedThisValue,
                                                 nullptr, evalStack.front().identifiers,
                                                 ed.specifier, &trValue, nullptr, &trType));
+
+    // A lambda argument means this can't be a real method call -- there's
+    // no .NET delegate to func-eval against. Only specific methods are
+    // recognized for this (see EvaluateLinqPredicateMethod); anything
+    // else is a clear "not supported" error rather than proceeding into
+    // the normal WalkMethods/WalkExtensionMethods dispatch below, which
+    // would just fail to find a real overload taking a delegate anyway.
+    if (std::any_of(lambdaArgs.begin(), lambdaArgs.end(), [](const std::string &s) { return !s.empty(); }))
+    {
+        if (argCount != 1 || lambdaArgs.at(0).empty())
+        {
+            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First";
+            return E_NOTIMPL;
+        }
+        evalStack.front().ResetEntry();
+        return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+    }
 
     bool searchStatic = false;
     if (trType != nullptr)
@@ -1485,6 +1710,20 @@ HRESULT ThisExpression(const Parser::Opcode &/*opcode*/, std::list<EvalStackEntr
     return S_OK;
 }
 
+// Pushes a marker entry rather than resolving to a real value -- lambdas
+// are only meaningful as an argument to specific methods recognized in
+// InvocationExpression, which checks isLambda before attempting the usual
+// value resolution (which would fail: there's no real identifier chain
+// or value here, just deferred body text -- see the lambda_expression
+// parser handler).
+HRESULT LambdaExpression(const Parser::Opcode &opcode, std::list<EvalStackEntry> &evalStack, std::string &/*output*/, EvalData &/*ed*/)
+{
+    evalStack.emplace_front();
+    evalStack.front().isLambda = true;
+    evalStack.front().lambdaBody = opcode.str;
+    return S_OK;
+}
+
 } // unnamed namespace
 
 HRESULT EvalStackMachine::Run(ICorDebugThread *pThread, FrameLevel frameLevel, const std::string &expression,
@@ -1530,7 +1769,8 @@ HRESULT EvalStackMachine::Run(ICorDebugThread *pThread, FrameLevel frameLevel, c
         {Parser::SyntaxKind::NullLiteralExpression, NullLiteralExpression},
         {Parser::SyntaxKind::SizeOfExpression, SizeOfExpression},
         {Parser::SyntaxKind::CoalesceExpression, CoalesceExpression},
-        {Parser::SyntaxKind::ThisExpression, ThisExpression}
+        {Parser::SyntaxKind::ThisExpression, ThisExpression},
+        {Parser::SyntaxKind::LambdaExpression, LambdaExpression}
     };
 
     // Note, internal variables start with "$" and must be replaced before CSharp syntax analyzer.

@@ -70,7 +70,16 @@ enum class SyntaxKind : uint8_t
     SizeOfExpression,
     TypeOfExpression,
     CoalesceExpression,
-    ThisExpression
+    ThisExpression,
+    // Not a real Roslyn SyntaxKind mapping -- carries a lambda's body as
+    // already-rewritten source text (see the lambda_expression handler in
+    // parser.cpp) rather than a compiled sub-program, so it doesn't push
+    // opcodes for its children the way every other handler does. Only
+    // meaningful as the sole argument to a handful of methods recognized
+    // in EvalStackMachine's InvocationExpression handling (Where/Any/All/
+    // Count/First), which recompile and evaluate it once per element via
+    // EvalStackMachine::EvaluateExpression's pForcedThisValue.
+    LambdaExpression
 };
 
 struct Opcode

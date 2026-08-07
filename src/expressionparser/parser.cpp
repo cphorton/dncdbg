@@ -5,6 +5,7 @@
 #include "expressionparser/parser.h"
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <new>
@@ -12,6 +13,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 #include <tree_sitter/api.h>
 extern "C" const TSLanguage *tree_sitter_c_sharp();
 
@@ -32,6 +34,74 @@ std::string_view GetNodeText(TSNode node, const std::string &source)
     const uint32_t start = ts_node_start_byte(node);
     const uint32_t end = ts_node_end_byte(node);
     return std::string_view(source).substr(start, end - start);
+}
+
+// For a lambda body subtree, finds every "<paramName>.<member>" occurrence
+// (paramName used as a plain member-access receiver) and returns the
+// body's source text with each such occurrence replaced by just
+// "<member>" -- e.g. "x.TemperatureC > 0" -> "TemperatureC > 0" for
+// paramName "x". The rewritten text can then be compiled and evaluated as
+// an ordinary expression against EvalStackMachine's pForcedThisValue
+// (which already supports bare, no-prefix member access resolving
+// against a forced instance -- used today for DebuggerDisplay-style
+// expressions), without needing any new named-parameter-binding
+// machinery of its own.
+//
+// Deliberately does not attempt to substitute *bare* (non-member-access)
+// occurrences of the parameter, e.g. a body of just "x" or "x == null" --
+// out of scope for the simple property-access/comparison bodies this is
+// meant for. Those are left as literal "x" in the rewritten text, which
+// will cleanly fail to resolve as a real identifier at evaluation time
+// (a clear error) rather than silently produce a wrong answer.
+std::string StripLambdaParameterReferences(TSNode bodyNode, const std::string &source, const std::string &paramName)
+{
+    struct Replacement
+    {
+        uint32_t start;
+        uint32_t end;
+        std::string text;
+    };
+    std::vector<Replacement> replacements;
+
+    std::function<void(TSNode)> visit = [&](TSNode node)
+    {
+        if (std::string_view(ts_node_type(node)) == "member_access_expression")
+        {
+            const TSNode receiver = ts_node_named_child(node, 0);
+            const TSNode member = ts_node_named_child(node, 1);
+            if (!ts_node_is_null(receiver) && !ts_node_is_null(member) &&
+                std::string_view(ts_node_type(receiver)) == "identifier" &&
+                GetNodeText(receiver, source) == paramName)
+            {
+                replacements.push_back({ts_node_start_byte(node), ts_node_end_byte(node), std::string(GetNodeText(member, source))});
+                return; // This whole span is replaced -- don't recurse into it.
+            }
+        }
+
+        const uint32_t childCount = ts_node_child_count(node);
+        for (uint32_t i = 0; i < childCount; ++i)
+        {
+            visit(ts_node_child(node, i));
+        }
+    };
+    visit(bodyNode);
+
+    std::sort(replacements.begin(), replacements.end(),
+              [](const Replacement &a, const Replacement &b) { return a.start < b.start; });
+
+    const uint32_t bodyStart = ts_node_start_byte(bodyNode);
+    std::string result(GetNodeText(bodyNode, source));
+
+    // Apply in reverse (end-to-start) order so earlier byte offsets stay
+    // valid as replacements shrink the string.
+    for (auto it = replacements.rbegin(); it != replacements.rend(); ++it)
+    {
+        const uint32_t relStart = it->start - bodyStart;
+        const uint32_t relEnd = it->end - bodyStart;
+        result.replace(relStart, relEnd - relStart, it->text);
+    }
+
+    return result;
 }
 
 // Pack 1 or 2 character string into uint16_t for use as map key.
@@ -382,6 +452,37 @@ HRESULT GenerateExecutionSteps(TSNode rootNode, const std::string &source, std::
         }
     },
     // Roslyn: InvocationExpression (e.g., Method())
+    // Roslyn: SimpleLambdaExpression (single, unparenthesized parameter and
+    // an expression body only -- "x => x.Foo > 0"). Parenthesized/multi-
+    // parameter lambdas ("(x) => ...", "(x, y) => ...") and block-bodied
+    // lambdas ("x => { ... }") aren't supported -- E_NOTIMPL rather than
+    // silently doing something wrong for those. Only meaningful as the
+    // sole argument to specific methods recognized in EvalStackMachine's
+    // InvocationExpression handling; doesn't push its children onto
+    // workStack like every other handler here, since its whole job is to
+    // capture the (rewritten) body text as one opcode, not compile it
+    // into the surrounding program directly.
+    {"lambda_expression",
+        [](TSNode node, const std::string &source, std::list<Opcode> &program, std::string &output, std::stack<WorkItem> &/*workStack*/) -> HRESULT
+        {
+            static const char *const paramsField = "parameters";
+            static const char *const bodyField = "body";
+            const TSNode paramNode = ts_node_child_by_field_name(node, paramsField, static_cast<uint32_t>(strlen(paramsField)));
+            const TSNode bodyNode = ts_node_child_by_field_name(node, bodyField, static_cast<uint32_t>(strlen(bodyField)));
+
+            if (ts_node_is_null(paramNode) || ts_node_is_null(bodyNode) ||
+                std::string_view(ts_node_type(paramNode)) != "implicit_parameter" ||
+                std::string_view(ts_node_type(bodyNode)) == "block")
+            {
+                output = "Only simple single-parameter, expression-bodied lambdas are supported (e.g. `x => x.Foo > 0`).";
+                return E_NOTIMPL;
+            }
+
+            const std::string paramName(GetNodeText(paramNode, source));
+            program.emplace_back(SyntaxKind::LambdaExpression, StripLambdaParameterReferences(bodyNode, source, paramName));
+            return S_OK;
+        }
+    },
     {"invocation_expression",
         [](TSNode node, const std::string &/*source*/, std::list<Opcode> &/*program*/, std::string &/*output*/, std::stack<WorkItem> &workStack) -> HRESULT
         {

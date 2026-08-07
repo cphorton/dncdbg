@@ -25,6 +25,7 @@ namespace dncdbg
 {
 
 class EvalExec;
+class EvalStackMachine;
 
 struct EvalStackEntry
 {
@@ -52,6 +53,13 @@ struct EvalStackEntry
     // In case trValue is editable and property, we need extra data in order to set value.
     // Note, this data directly connected with `trValue` and could be available only in case `editable` is true.
     std::unique_ptr<Evaluator::SetterData> setterData;
+    // This entry is an unevaluated lambda (see SyntaxKind::LambdaExpression):
+    // lambdaBody holds its already-rewritten (parameter references stripped)
+    // body source text, not a resolved value -- trValue stays null. Only
+    // meaningful as a method-call argument; InvocationExpression checks this
+    // before attempting to resolve the entry to a value the normal way.
+    bool isLambda{false};
+    std::string lambdaBody;
 
     void ResetEntry(ResetLiteralStatus resetLiteral = ResetLiteralStatus::Yes)
     {
@@ -65,6 +73,8 @@ struct EvalStackEntry
         }
         editable = false;
         setterData.reset();
+        isLambda = false;
+        lambdaBody.clear();
     }
 };
 
@@ -82,6 +92,13 @@ struct EvalData
     FrameLevel frameLevel;
     FormatSpecifier specifier{FormatSpecifier::None};
     ICorDebugValue *pForcedThisValue{nullptr};
+    // Set once at construction (mirrors pEvaluator/pEvalExec above). Lets
+    // InvocationExpression's LINQ-predicate handling (Where/Any/All/Count/
+    // First with a lambda argument) call back into EvaluateExpression()
+    // recursively -- once per element, with pForcedThisValue bound to that
+    // element -- to evaluate the lambda's (already parameter-stripped)
+    // body text.
+    EvalStackMachine *pEvalStackMachine{nullptr};
 };
 
 class EvalStackMachine
@@ -95,6 +112,7 @@ class EvalStackMachine
     {
         m_evalData.pEvaluator = m_sharedEvaluator.get();
         m_evalData.pEvalExec = m_sharedEvalExec.get();
+        m_evalData.pEvalStackMachine = this;
     }
 
     // Evaluate expression. Optional, return `editable` state and in case result is property - setter related information.

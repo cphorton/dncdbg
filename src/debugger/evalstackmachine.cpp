@@ -158,15 +158,14 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
 // QuickWatch expression into hundreds of chances to hit that.
 constexpr uint32_t kMaxLambdaMethodElements = 200;
 
-// OrderBy/GroupBy/etc aren't handled here yet -- Where, Select and
-// SelectMany (see EvaluateLinqWhereMethod/EvaluateLinqSelectMethod/
-// EvaluateLinqSelectManyMethod below) prove the "materialize a new array
-// via ICorDebugEval2::NewParameterizedArray" mechanism works for a
-// same-typed filter, a differently-typed projection, and a flattened
-// concatenation of per-element sub-sequences; OrderBy/GroupBy need
-// comparison/grouping semantics beyond resolving a single element type
-// from one representative element/sub-sequence, which is a different
-// kind of new ground.
+// OrderByDescending/ThenBy/GroupBy/etc aren't handled here yet -- Where,
+// Select, SelectMany, and OrderBy (see EvaluateLinqWhereMethod/
+// EvaluateLinqSelectMethod/EvaluateLinqSelectManyMethod/
+// EvaluateLinqOrderByMethod below) cover a same-typed filter, a
+// differently-typed projection, a flattened concatenation of per-element
+// sub-sequences, and a same-typed reordering by a per-element key;
+// GroupBy needs actual grouping semantics (multiple output groups, not
+// one flat sequence), which is a different kind of new ground.
 HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::string &lambdaBody,
                                     ICorDebugValue *pReceiver, EvalStackEntry &resultEntry,
                                     std::string &output, EvalData &ed)
@@ -1301,6 +1300,323 @@ HRESULT EvaluateLinqSelectManyMethod(const std::string &lambdaBody, ICorDebugVal
     return S_OK;
 }
 
+// A key extracted from evaluating an OrderBy key selector, converted to a
+// plain C++ value immediately rather than held as an ICorDebugValue --
+// see EvaluateLinqOrderByMethod's comment below for why.
+struct OrderByKey
+{
+    CorElementType elemType = ELEMENT_TYPE_MAX;
+    int64_t intValue = 0;
+    double doubleValue = 0.0;
+    std::string strValue;
+};
+
+bool IsSupportedOrderByKeyType(CorElementType elemType)
+{
+    switch (elemType)
+    {
+        case ELEMENT_TYPE_BOOLEAN:
+        case ELEMENT_TYPE_CHAR:
+        case ELEMENT_TYPE_I1:
+        case ELEMENT_TYPE_U1:
+        case ELEMENT_TYPE_I2:
+        case ELEMENT_TYPE_U2:
+        case ELEMENT_TYPE_I4:
+        case ELEMENT_TYPE_U4:
+        case ELEMENT_TYPE_I8:
+        case ELEMENT_TYPE_U8:
+        case ELEMENT_TYPE_R4:
+        case ELEMENT_TYPE_R8:
+        case ELEMENT_TYPE_STRING:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Extracts a sort key from an already-evaluated key-selector result into a
+// plain C++ value immediately, before it risks being neutered by the next
+// element's key-selector func-eval, rather than holding onto every
+// element's key as an ICorDebugValue across the whole sort. Deliberately
+// limited to primitive numeric/bool/char and string key types: comparing
+// two arbitrary .NET values generically would need calling their own
+// CompareTo/operator< via func-eval, once per comparison the sort makes
+// (O(n log n) of them, not O(n) like every other per-element cost in this
+// file), which is both slower and considerably riskier than what this
+// does instead -- extract once per element, then sort entirely in C++
+// with no further func-evals at all.
+HRESULT ExtractOrderByKey(ICorDebugValue *pValue, OrderByKey &key, std::string &output)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDeref;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pValue, &trDeref, &isNull));
+    if (isNull == TRUE || trDeref == nullptr)
+    {
+        output = "error: 'OrderBy' key selector returned null";
+        return E_INVALIDARG;
+    }
+
+    CorElementType elemType = ELEMENT_TYPE_MAX;
+    IfFailRet(trDeref->GetType(&elemType));
+
+    if (!IsSupportedOrderByKeyType(elemType))
+    {
+        output = "error: 'OrderBy' only supports a numeric, bool, char, or string key selector result";
+        return E_NOTIMPL;
+    }
+
+    key.elemType = elemType;
+
+    if (elemType == ELEMENT_TYPE_STRING)
+    {
+        return PrintStringValue(trDeref, key.strValue);
+    }
+
+    ToRelease<ICorDebugGenericValue> trGenValue;
+    IfFailRet(trDeref->QueryInterface(IID_ICorDebugGenericValue, reinterpret_cast<void **>(&trGenValue)));
+
+    if (elemType == ELEMENT_TYPE_R4)
+    {
+        float v = 0.0F;
+        IfFailRet(trGenValue->GetValue(static_cast<void *>(&v)));
+        key.doubleValue = static_cast<double>(v);
+        return S_OK;
+    }
+    if (elemType == ELEMENT_TYPE_R8)
+    {
+        double v = 0.0;
+        IfFailRet(trGenValue->GetValue(static_cast<void *>(&v)));
+        key.doubleValue = v;
+        return S_OK;
+    }
+
+    // Remaining supported types are all integer-like and fit within 8
+    // bytes. ICorDebugGenericValue::GetValue writes exactly the type's
+    // own size in bytes starting at the buffer's first byte; zero-
+    // initializing the full 8-byte buffer first and then narrowing
+    // (before widening back to int64_t) means the correct value comes
+    // out regardless of how many bytes were actually written -- the
+    // narrow-then-widen cast sequence below does C++'s normal sign
+    // extension itself and never looks at whatever's left in the unused
+    // upper bytes.
+    uint64_t raw = 0;
+    IfFailRet(trGenValue->GetValue(static_cast<void *>(&raw)));
+
+    switch (elemType)
+    {
+        case ELEMENT_TYPE_BOOLEAN: key.intValue = static_cast<int64_t>(static_cast<uint8_t>(raw) != 0); break;
+        case ELEMENT_TYPE_CHAR:    key.intValue = static_cast<int64_t>(static_cast<uint16_t>(raw)); break;
+        case ELEMENT_TYPE_I1:      key.intValue = static_cast<int64_t>(static_cast<int8_t>(static_cast<uint8_t>(raw))); break; // NOLINT(bugprone-signed-char-misuse,cert-str34-c)
+        case ELEMENT_TYPE_U1:      key.intValue = static_cast<int64_t>(static_cast<uint8_t>(raw)); break;
+        case ELEMENT_TYPE_I2:      key.intValue = static_cast<int64_t>(static_cast<int16_t>(raw)); break;
+        case ELEMENT_TYPE_U2:      key.intValue = static_cast<int64_t>(static_cast<uint16_t>(raw)); break;
+        case ELEMENT_TYPE_I4:      key.intValue = static_cast<int64_t>(static_cast<int32_t>(raw)); break;
+        case ELEMENT_TYPE_U4:      key.intValue = static_cast<int64_t>(static_cast<uint32_t>(raw)); break;
+        case ELEMENT_TYPE_I8:
+        case ELEMENT_TYPE_U8:
+            // U8 values above INT64_MAX compare incorrectly against
+            // smaller ones (wraps negative) -- an accepted limitation
+            // for sort-key purposes rather than a separate unsigned
+            // comparison path.
+            key.intValue = static_cast<int64_t>(raw);
+            break;
+        default:
+            return E_UNEXPECTED; // unreachable -- IsSupportedOrderByKeyType already filtered this
+    }
+    return S_OK;
+}
+
+// OrderBy, alongside EvaluateLinqWhereMethod above. Filters nothing --
+// the destination has the same length and the same element type as the
+// source (reusing Where's own "read the element type from the receiver's
+// own array type" approach, not a projected type like Select) -- but
+// reorders elements by a key computed once per element via the lambda
+// body. See ExtractOrderByKey above for why the keys themselves are
+// converted to plain C++ values immediately rather than held as
+// ICorDebugValues the way Where holds matched indices, and why key
+// selector results are limited to primitive/string types.
+//
+// A stable sort (std::stable_sort) matches C#'s own documented guarantee
+// for OrderBy: elements with equal keys keep their original relative
+// order.
+HRESULT EvaluateLinqOrderByMethod(const std::string &lambdaBody, ICorDebugValue *pReceiver,
+                                  EvalStackEntry &resultEntry, std::string &output, EvalData &ed)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: 'OrderBy' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+    if (cElements > kMaxLambdaMethodElements)
+    {
+        output = "error: 'OrderBy' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+
+    // Destination element type: same as the source's own element type,
+    // read once up front the same way EvaluateLinqWhereMethod does --
+    // OrderBy reorders, it doesn't project.
+    ToRelease<ICorDebugValue2> trReceiverValue2;
+    IfFailRet(trArrayValue->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trReceiverValue2)));
+    ToRelease<ICorDebugType> trArrayType;
+    IfFailRet(trReceiverValue2->GetExactType(&trArrayType));
+    ToRelease<ICorDebugType> trElementType;
+    IfFailRet(trArrayType->GetFirstTypeParameter(&trElementType));
+
+    std::vector<std::pair<uint32_t, OrderByKey>> keyed;
+    keyed.reserve(cElements);
+
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trKeyResult;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trElement.GetPtr(), &trKeyResult, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        OrderByKey key;
+        std::string keyOutput;
+        Status = ExtractOrderByKey(trKeyResult, key, keyOutput);
+        if (FAILED(Status))
+        {
+            output = keyOutput;
+            break;
+        }
+
+        if (!keyed.empty() && key.elemType != keyed.front().second.elemType)
+        {
+            output = "error: 'OrderBy' key selector must return the same type for every element";
+            Status = E_INVALIDARG;
+            break;
+        }
+
+        keyed.emplace_back(i, std::move(key));
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    std::stable_sort(keyed.begin(), keyed.end(),
+                     [](const std::pair<uint32_t, OrderByKey> &a, const std::pair<uint32_t, OrderByKey> &b)
+                     {
+                         const OrderByKey &ka = a.second;
+                         const OrderByKey &kb = b.second;
+                         if (ka.elemType == ELEMENT_TYPE_STRING)
+                         {
+                             return ka.strValue < kb.strValue;
+                         }
+                         if (ka.elemType == ELEMENT_TYPE_R4 || ka.elemType == ELEMENT_TYPE_R8)
+                         {
+                             return ka.doubleValue < kb.doubleValue;
+                         }
+                         return ka.intValue < kb.intValue;
+                     });
+
+    ToRelease<ICorDebugValue> trNewArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trElementType, cElements, &trNewArrayValue));
+
+    // See DereferenceArrayEvalResult's comment above EvaluateLinqWhereMethod
+    // for why this needs the narrower, reference-only dereference, and why
+    // array creation for a non-primitive value-type element type can fail
+    // even though everything up to here succeeded. Safe to do only once
+    // here (like EvaluateLinqWhereMethod, not per-iteration like
+    // EvaluateLinqSelectMethod): nothing between this point and the end of
+    // the copy loop below is a func-eval.
+    ToRelease<ICorDebugValue> trDerefNewArrayValue;
+    BOOL isNullNewArray = FALSE;
+    IfFailRet(DereferenceArrayEvalResult(trNewArrayValue, &trDerefNewArrayValue, &isNullNewArray));
+    if (isNullNewArray == TRUE || trDerefNewArrayValue == nullptr)
+    {
+        output = "error: failed to create the result array";
+        return E_UNEXPECTED;
+    }
+    ToRelease<ICorDebugArrayValue> trNewArray;
+    if (FAILED(trDerefNewArrayValue->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArray))))
+    {
+        output = "error: 'OrderBy' with a lambda argument could not create the result array for this "
+                 "element type (this can happen for non-primitive value types)";
+        return E_NOTIMPL;
+    }
+
+    ToRelease<ICorDebugValue> trDerefReceiverCopy;
+    BOOL isNullCopy = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiverCopy, &isNullCopy));
+    if (isNullCopy == TRUE || trDerefReceiverCopy == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+    ToRelease<ICorDebugArrayValue> trArrayValueCopy;
+    IfFailRet(trDerefReceiverCopy->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueCopy)));
+
+    for (uint32_t j = 0; j < cElements; ++j)
+    {
+        const uint32_t srcIndex = keyed.at(j).first;
+
+        ToRelease<ICorDebugValue> trSrcElement;
+        IfFailRet(trArrayValueCopy->GetElementAtPosition(srcIndex, &trSrcElement));
+
+        ToRelease<ICorDebugValue> trDstElement;
+        IfFailRet(trNewArray->GetElementAtPosition(j, &trDstElement));
+
+        CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+        IfFailRet(trSrcElement->GetType(&elemTypeSrc));
+        CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+        IfFailRet(trDstElement->GetType(&elemTypeDst));
+
+        IfFailRet(CopyValue(trSrcElement, trDstElement, elemTypeSrc, elemTypeDst));
+    }
+
+    resultEntry.trValue = trNewArrayValue.Detach();
+    return S_OK;
+}
+
 HRESULT ImplicitCast(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, bool srcLiteral, EvalData &ed)
 {
     HRESULT Status = S_OK;
@@ -1820,16 +2136,16 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
     // no .NET delegate to func-eval against. Only specific methods are
     // recognized for this (see EvaluateLinqPredicateMethod/
     // EvaluateLinqWhereMethod/EvaluateLinqSelectMethod/
-    // EvaluateLinqSelectManyMethod); anything else is a clear "not
-    // supported" error rather than proceeding into the normal
-    // WalkMethods/WalkExtensionMethods dispatch below, which would just
-    // fail to find a real overload taking a delegate anyway.
+    // EvaluateLinqSelectManyMethod/EvaluateLinqOrderByMethod); anything
+    // else is a clear "not supported" error rather than proceeding into
+    // the normal WalkMethods/WalkExtensionMethods dispatch below, which
+    // would just fail to find a real overload taking a delegate anyway.
     if (std::any_of(lambdaArgs.begin(), lambdaArgs.end(), [](const std::string &s) { return !s.empty(); }))
     {
         if (argCount != 1 || lambdaArgs.at(0).empty())
         {
             output = "error: lambda expressions are only supported as the single argument to "
-                     "Any/All/Count/First/Where/Select/SelectMany";
+                     "Any/All/Count/First/Where/Select/SelectMany/OrderBy";
             return E_NOTIMPL;
         }
         evalStack.front().ResetEntry();
@@ -1844,6 +2160,10 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
         if (funcName == "SelectMany")
         {
             return EvaluateLinqSelectManyMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+        }
+        if (funcName == "OrderBy")
+        {
+            return EvaluateLinqOrderByMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
         }
         return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
     }

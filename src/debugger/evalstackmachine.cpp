@@ -138,22 +138,33 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
     return S_OK;
 }
 
-// Handles Any/All/Count/First when called with a single lambda argument
-// (see the lambda_expression parser handler and the LambdaExpression
-// stack-entry marker above) instead of the normal WalkMethods/
-// WalkExtensionMethods dispatch in InvocationExpression, which can't work
-// here -- there's no real .NET delegate to func-eval against. Iterates
-// the receiver array's elements (the same ICorDebugArrayValue walk
-// Evaluator::WalkMembers uses for array display) and re-evaluates the
+// Handles Any/All/Count/First/Where when called with a single lambda
+// argument (see the lambda_expression parser handler and the
+// LambdaExpression stack-entry marker above) instead of the normal
+// WalkMethods/WalkExtensionMethods dispatch in InvocationExpression, which
+// can't work here -- there's no real .NET delegate to func-eval against.
+// Iterates the receiver array's elements (the same ICorDebugArrayValue
+// walk Evaluator::WalkMembers uses for array display) and re-evaluates the
 // lambda's (already parameter-stripped, see StripLambdaParameterReferences
 // in parser.cpp) body once per element via a recursive EvaluateExpression
 // call with pForcedThisValue bound to that element.
 //
-// Where/Select aren't handled here yet -- they need a new array
-// materialized on the debuggee heap (ICorDebugEval2::NewParameterizedArray,
-// not used anywhere in this codebase yet) rather than a scalar/single-
-// element result, which is meaningfully more new ground; deliberately
-// left for a follow-up once this core per-element mechanism is proven.
+// Each element potentially costs one real func-eval (the lambda body,
+// e.g. a record auto-property getter), and every func-eval risks
+// EvalWaiter's timeout-then-failed-abort path, which on CoreCLR can
+// corrupt the whole debuggee process for the rest of the session, not
+// just this expression (see EvalWaiter::WaitEvalResult). Cap how many
+// elements either function will walk so a huge collection can't turn one
+// QuickWatch expression into hundreds of chances to hit that.
+constexpr uint32_t kMaxLambdaMethodElements = 200;
+
+// Select/SelectMany/OrderBy/etc aren't handled here yet -- Where (see
+// EvaluateLinqWhereMethod below) proved the "materialize a new array via
+// ICorDebugEval2::NewParameterizedArray" mechanism works, but those need a
+// *different* element type on the destination array than the source
+// (Select's projection result type, not the source element type Where
+// reuses), which EvaluateLinqWhereMethod's element-type lookup doesn't
+// handle; deliberately left for a follow-up.
 HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::string &lambdaBody,
                                     ICorDebugValue *pReceiver, EvalStackEntry &resultEntry,
                                     std::string &output, EvalData &ed)
@@ -186,22 +197,10 @@ HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::stri
     uint32_t cElements = 0;
     IfFailRet(trArrayValue->GetCount(&cElements));
 
-    // Each element potentially costs one real func-eval (the lambda body,
-    // e.g. a record auto-property getter). Every func-eval has its own 5s
-    // (+5s abort-wait) timeout in EvalWaiter::WaitEvalResult, and on
-    // CoreCLR a timed-out eval that then fails to abort cleanly leaves the
-    // whole debuggee process in a broken state for the rest of the session
-    // (see the "Fatal error, eval abort failed" path there) -- not
-    // recoverable short of restarting the debug session. That risk exists
-    // for any single slow func-eval, lambda or not, but iterating a large
-    // collection multiplies how many chances we take. Cap it so a huge
-    // collection can't turn one QuickWatch expression into hundreds of
-    // func-evals and hundreds of chances to hit that failure mode.
-    static constexpr uint32_t kMaxLambdaPredicateElements = 200;
-    if (cElements > kMaxLambdaPredicateElements)
+    if (cElements > kMaxLambdaMethodElements)
     {
         output = "error: '" + funcName + "' with a lambda argument supports at most " +
-                 std::to_string(kMaxLambdaPredicateElements) + " elements (collection has " +
+                 std::to_string(kMaxLambdaMethodElements) + " elements (collection has " +
                  std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
                  "eval can corrupt the debug session";
         return E_NOTIMPL;
@@ -555,6 +554,194 @@ HRESULT CopyValue(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, CorEleme
     }
 
     return E_NOTIMPL;
+}
+
+// Where, alongside EvaluateLinqPredicateMethod above (same lambda-argument
+// dispatch, same per-element re-evaluation of the lambda body). Unlike
+// Any/All/Count/First, the result isn't a scalar -- it's a new sequence,
+// so this materializes a real array on the debuggee heap
+// (ICorDebugEval2::NewParameterizedArray, via EvalExec::NewArray) sized to
+// the match count and copies matching elements into it.
+//
+// Two passes rather than one: pass 1 evaluates the predicate per element
+// and records only *indices*, not the ICorDebugValue elements themselves
+// -- each predicate evaluation is a func-eval that can neuter previously-
+// held values (see EvaluateLinqPredicateMethod's re-dereference comment),
+// so holding onto matched elements across the loop the way a naive filter
+// would isn't safe. Pass 2 runs after all per-element func-evals (and the
+// one func-eval to create the destination array) are done, re-fetches
+// each matching element fresh from the receiver, and copies it into the
+// new array via CopyValue -- GetElementAtPosition and CopyValue's
+// SetValue calls are plain debuggee memory reads/writes, not func-evals,
+// so nothing in pass 2 can neuter anything else in pass 2.
+HRESULT EvaluateLinqWhereMethod(const std::string &lambdaBody, ICorDebugValue *pReceiver,
+                                EvalStackEntry &resultEntry, std::string &output, EvalData &ed)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: 'Where' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+    if (cElements > kMaxLambdaMethodElements)
+    {
+        output = "error: 'Where' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+
+    // Element type for the destination array, queried once up front from
+    // the receiver's own exact type. ICorDebugType is type-system
+    // metadata, not a runtime value tied to a particular eval/GC
+    // generation, so (unlike ICorDebugValue) it's safe to hold across the
+    // predicate loop's func-evals below.
+    //
+    // QI for ICorDebugValue2 specifically off trArrayValue (the
+    // ICorDebugArrayValue-typed pointer), not off trDerefReceiver (the
+    // plain ICorDebugValue-typed one) -- valueprint.cpp's PrintArrayValue
+    // does the same for the identical GetExactType/GetFirstTypeParameter
+    // lookup, and empirically (confirmed live) QI'ing from the base
+    // ICorDebugValue pointer instead fails with E_NOINTERFACE here, even
+    // though both pointers refer to the same underlying array object --
+    // netcoredbg's ICorDebugValue implementations don't appear to honor
+    // COM's identity-of-interfaces rule (QueryInterface from any interface
+    // on an object should reach the same set of interfaces) for this pair.
+    ToRelease<ICorDebugValue2> trReceiverValue2;
+    IfFailRet(trArrayValue->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trReceiverValue2)));
+    ToRelease<ICorDebugType> trArrayType;
+    IfFailRet(trReceiverValue2->GetExactType(&trArrayType));
+    ToRelease<ICorDebugType> trElementType;
+    IfFailRet(trArrayType->GetFirstTypeParameter(&trElementType));
+
+    std::vector<uint32_t> matchingIndices;
+
+    // See EvaluateLinqPredicateMethod for why this needs saving/restoring.
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        // Re-dereference fresh each iteration -- see EvaluateLinqPredicateMethod.
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trPredicateResult;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trElement.GetPtr(), &trPredicateResult, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        bool predicateValue = false;
+        if (FAILED(Status = ExtractBoolValue(trPredicateResult, predicateValue)))
+        {
+            output = "error: lambda body '" + lambdaBody + "' did not evaluate to a bool";
+            break;
+        }
+
+        if (predicateValue)
+        {
+            matchingIndices.push_back(i);
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+#ifdef BIT64
+    assert(matchingIndices.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+#endif
+    ToRelease<ICorDebugValue> trNewArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trElementType, static_cast<uint32_t>(matchingIndices.size()), &trNewArrayValue));
+
+    // The func-eval result is an object reference, same as any other
+    // reference-typed func-eval result (e.g. a receiver identifier before
+    // DereferenceAndUnboxValue at the top of this function) -- it doesn't
+    // expose ICorDebugArrayValue directly until dereferenced. Confirmed
+    // live: QI'ing IID_ICorDebugArrayValue straight off trNewArrayValue
+    // fails with E_NOINTERFACE (0x80004002).
+    ToRelease<ICorDebugValue> trDerefNewArrayValue;
+    BOOL isNullNewArray = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(trNewArrayValue, &trDerefNewArrayValue, &isNullNewArray));
+    if (isNullNewArray == TRUE || trDerefNewArrayValue == nullptr)
+    {
+        output = "error: failed to create the result array";
+        return E_UNEXPECTED;
+    }
+
+    ToRelease<ICorDebugArrayValue> trNewArray;
+    IfFailRet(trDerefNewArrayValue->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArray)));
+
+    // Single fresh re-dereference here (not per-iteration like the
+    // predicate loop above): nothing in this loop -- GetElementAtPosition,
+    // CopyValue -- is a func-eval, so nothing here can neuter it mid-loop.
+    // It only needs to be fresh relative to the NewArray call just above,
+    // which is the one func-eval since the predicate loop finished.
+    ToRelease<ICorDebugValue> trDerefReceiverCopy;
+    BOOL isNullCopy = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiverCopy, &isNullCopy));
+    if (isNullCopy == TRUE || trDerefReceiverCopy == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+    ToRelease<ICorDebugArrayValue> trArrayValueCopy;
+    IfFailRet(trDerefReceiverCopy->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueCopy)));
+
+    for (size_t j = 0; j < matchingIndices.size(); ++j)
+    {
+        ToRelease<ICorDebugValue> trSrcElement;
+        IfFailRet(trArrayValueCopy->GetElementAtPosition(matchingIndices.at(j), &trSrcElement));
+
+        ToRelease<ICorDebugValue> trDstElement;
+        IfFailRet(trNewArray->GetElementAtPosition(static_cast<uint32_t>(j), &trDstElement));
+
+        CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+        IfFailRet(trSrcElement->GetType(&elemTypeSrc));
+        CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+        IfFailRet(trDstElement->GetType(&elemTypeDst));
+
+        IfFailRet(CopyValue(trSrcElement, trDstElement, elemTypeSrc, elemTypeDst));
+    }
+
+    resultEntry.trValue = trNewArrayValue.Detach();
+    return S_OK;
 }
 
 HRESULT ImplicitCast(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, bool srcLiteral, EvalData &ed)
@@ -1074,18 +1261,23 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
 
     // A lambda argument means this can't be a real method call -- there's
     // no .NET delegate to func-eval against. Only specific methods are
-    // recognized for this (see EvaluateLinqPredicateMethod); anything
-    // else is a clear "not supported" error rather than proceeding into
-    // the normal WalkMethods/WalkExtensionMethods dispatch below, which
-    // would just fail to find a real overload taking a delegate anyway.
+    // recognized for this (see EvaluateLinqPredicateMethod/
+    // EvaluateLinqWhereMethod); anything else is a clear "not supported"
+    // error rather than proceeding into the normal WalkMethods/
+    // WalkExtensionMethods dispatch below, which would just fail to find a
+    // real overload taking a delegate anyway.
     if (std::any_of(lambdaArgs.begin(), lambdaArgs.end(), [](const std::string &s) { return !s.empty(); }))
     {
         if (argCount != 1 || lambdaArgs.at(0).empty())
         {
-            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First";
+            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First/Where";
             return E_NOTIMPL;
         }
         evalStack.front().ResetEntry();
+        if (funcName == "Where")
+        {
+            return EvaluateLinqWhereMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+        }
         return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
     }
 

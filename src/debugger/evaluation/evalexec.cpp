@@ -562,4 +562,25 @@ HRESULT EvalExec::CreateValueType(ICorDebugThread *pThread, ICorDebugClass *pVal
     return trGenericValue->SetValue(valueData);
 }
 
+HRESULT EvalExec::NewArray(ICorDebugThread *pThread, ICorDebugType *pElementType, uint32_t count, ICorDebugValue **ppArrayValue)
+{
+    // Single-dimension, zero-based array (the only shape LINQ-style
+    // sequences produce/consume here). Passing an explicit 0 lower bound
+    // (rather than nullptr) mirrors upstream netcoredbg's own use of this
+    // API in evalhelpers.cpp -- the IDL marks lowBounds [in, size_is(rank)],
+    // not optional.
+    ULONG32 dims = count;
+    ULONG32 lowBounds = 0;
+    return m_sharedEvalWaiter->WaitEvalResult(pThread, ppArrayValue,
+        [&](ICorDebugEval *pEval) -> HRESULT
+        {
+            // Note, this code execution is protected by EvalWaiter mutex.
+            HRESULT Status = S_OK;
+            ToRelease<ICorDebugEval2> trEval2;
+            IfFailRet(pEval->QueryInterface(IID_ICorDebugEval2, reinterpret_cast<void **>(&trEval2)));
+            IfFailRet(trEval2->NewParameterizedArray(pElementType, 1, &dims, &lowBounds));
+            return S_OK;
+        });
+}
+
 } // namespace dncdbg

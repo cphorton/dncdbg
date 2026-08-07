@@ -57,6 +57,8 @@ class EvalExec
 
     HRESULT CreateValueType(ICorDebugThread *pThread, ICorDebugClass *pValueTypeClass, void *valueData, ICorDebugValue **ppValue);
 
+    HRESULT NewArray(ICorDebugThread *pThread, ICorDebugType *pElementType, uint32_t count, ICorDebugValue **ppArrayValue);
+
     [[nodiscard]] uint32_t GetEvalFlags() const
     {
         return m_evalFlags;

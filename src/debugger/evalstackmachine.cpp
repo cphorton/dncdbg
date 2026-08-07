@@ -138,8 +138,8 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
     return S_OK;
 }
 
-// Handles Any/All/Count/First/Where when called with a single lambda
-// argument (see the lambda_expression parser handler and the
+// Handles Any/All/Count/First/Where/Select when called with a single
+// lambda argument (see the lambda_expression parser handler and the
 // LambdaExpression stack-entry marker above) instead of the normal
 // WalkMethods/WalkExtensionMethods dispatch in InvocationExpression, which
 // can't work here -- there's no real .NET delegate to func-eval against.
@@ -158,13 +158,15 @@ HRESULT ExtractBoolValue(ICorDebugValue *pValue, bool &result)
 // QuickWatch expression into hundreds of chances to hit that.
 constexpr uint32_t kMaxLambdaMethodElements = 200;
 
-// Select/SelectMany/OrderBy/etc aren't handled here yet -- Where (see
-// EvaluateLinqWhereMethod below) proved the "materialize a new array via
-// ICorDebugEval2::NewParameterizedArray" mechanism works, but those need a
-// *different* element type on the destination array than the source
-// (Select's projection result type, not the source element type Where
-// reuses), which EvaluateLinqWhereMethod's element-type lookup doesn't
-// handle; deliberately left for a follow-up.
+// SelectMany/OrderBy/GroupBy/etc aren't handled here yet -- Where and
+// Select (see EvaluateLinqWhereMethod/EvaluateLinqSelectMethod below)
+// prove the "materialize a new array via
+// ICorDebugEval2::NewParameterizedArray" mechanism works for both a
+// same-typed filter and a differently-typed projection; SelectMany needs
+// the destination to be a *flattened* concatenation of per-element
+// sub-sequences rather than one slot per source element, which is
+// meaningfully more new ground; OrderBy/GroupBy need comparison/grouping
+// semantics beyond a single element type resolved from element 0.
 HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::string &lambdaBody,
                                     ICorDebugValue *pReceiver, EvalStackEntry &resultEntry,
                                     std::string &output, EvalData &ed)
@@ -744,6 +746,194 @@ HRESULT EvaluateLinqWhereMethod(const std::string &lambdaBody, ICorDebugValue *p
     return S_OK;
 }
 
+// Select, alongside EvaluateLinqWhereMethod above. Unlike Where, every
+// source element produces a destination element (no filtering, same
+// length in and out), and -- the harder part -- the destination element
+// type is the lambda body's *projection* type (e.g. `x => x.Summary`
+// projects WeatherForecast[] to string[]), not the source array's own
+// element type Where reuses.
+//
+// There's no static type system here to ask "what does this lambda body
+// return" without evaluating it, so that type is discovered by evaluating
+// the projection for element 0 -- a throwaway probe evaluation, its
+// result discarded once its ICorDebugType is read via GetExactType()
+// (itself not a func-eval, so the probe result isn't at risk from that
+// call specifically) -- then used to create the destination array.
+// Creating the array is *itself* a func-eval, though, which neuters the
+// probe result exactly like every other previously-held value in this
+// file, so element 0 gets projected a second time in the main fill loop
+// below along with every other element, rather than trying to reuse it.
+// A minor, deliberate inefficiency (one redundant func-eval) in exchange
+// for reusing the same neuter-safe fresh-fetch-every-iteration pattern
+// for every element uniformly instead of special-casing element 0 in the
+// fill loop too.
+//
+// The fill loop itself re-dereferences *two* previously-obtained values
+// fresh every iteration, not just the receiver like Where's predicate
+// loop does: the destination array too, via the same
+// DereferenceAndUnboxValue(trNewArrayValue, ...) pattern used once
+// (outside any loop) in EvaluateLinqWhereMethod -- there, safe to do
+// only once because nothing between that point and the copy loop is a
+// func-eval; here, the projection is evaluated (a func-eval) once per
+// iteration *before* the destination array is touched that same
+// iteration, so without re-dereferencing it fresh each time the second
+// iteration's projection eval would neuter the array reference obtained
+// during the first.
+HRESULT EvaluateLinqSelectMethod(const std::string &lambdaBody, ICorDebugValue *pReceiver,
+                                 EvalStackEntry &resultEntry, std::string &output, EvalData &ed)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: 'Select' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+    if (cElements > kMaxLambdaMethodElements)
+    {
+        output = "error: 'Select' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+    if (cElements == 0)
+    {
+        // Nothing to probe a projection type from, and this evaluator has
+        // no static type system to fall back on -- rather than guessing
+        // (e.g. defaulting to object[]), fail clearly.
+        output = "error: 'Select' with a lambda argument on an empty sequence is not supported "
+                 "(cannot determine the result element type without at least one element)";
+        return E_NOTIMPL;
+    }
+
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    // Probe: evaluate the projection for element 0 purely to discover its
+    // ICorDebugType. The value itself is discarded (trProbeResult goes
+    // out of scope at the end of this block) -- it will very likely be
+    // neutered by the NewArray call below anyway, and is re-computed for
+    // real in the fill loop.
+    ToRelease<ICorDebugType> trElementType;
+    {
+        ToRelease<ICorDebugValue> trProbeElement;
+        if (FAILED(Status = trArrayValue->GetElementAtPosition(0, &trProbeElement)))
+        {
+            ed.pForcedThisValue = savedForcedThisValue;
+            return Status;
+        }
+
+        ToRelease<ICorDebugValue> trProbeResult;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trProbeElement.GetPtr(), &trProbeResult, evalOutput);
+        ed.pForcedThisValue = savedForcedThisValue;
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element 0")
+                : evalOutput;
+            return Status;
+        }
+
+        ToRelease<ICorDebugValue2> trProbeResultValue2;
+        IfFailRet(trProbeResult->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trProbeResultValue2)));
+        IfFailRet(trProbeResultValue2->GetExactType(&trElementType));
+    }
+
+    ToRelease<ICorDebugValue> trNewArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trElementType, cElements, &trNewArrayValue));
+
+    // See EvaluateLinqWhereMethod for why the func-eval result needs
+    // dereferencing before it exposes ICorDebugArrayValue.
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trSrcElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trSrcElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trProjected;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trSrcElement.GetPtr(), &trProjected, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDerefNewArrayIter;
+        BOOL isNullNewArrayIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(trNewArrayValue, &trDerefNewArrayIter, &isNullNewArrayIter)) ||
+            isNullNewArrayIter == TRUE || trDerefNewArrayIter == nullptr)
+        {
+            output = "error: failed to access the result array";
+            Status = E_UNEXPECTED;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trNewArrayIter;
+        if (FAILED(Status = trDerefNewArrayIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArrayIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDstElement;
+        if (FAILED(Status = trNewArrayIter->GetElementAtPosition(i, &trDstElement)))
+        {
+            break;
+        }
+
+        CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+        IfFailRet(trProjected->GetType(&elemTypeSrc));
+        CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+        IfFailRet(trDstElement->GetType(&elemTypeDst));
+
+        if (FAILED(Status = CopyValue(trProjected, trDstElement, elemTypeSrc, elemTypeDst)))
+        {
+            output = "error: projected element " + std::to_string(i) +
+                     " has a different type than element 0 -- Select requires every element to "
+                     "project to the same type";
+            break;
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    resultEntry.trValue = trNewArrayValue.Detach();
+    return S_OK;
+}
+
 HRESULT ImplicitCast(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, bool srcLiteral, EvalData &ed)
 {
     HRESULT Status = S_OK;
@@ -1262,21 +1452,25 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
     // A lambda argument means this can't be a real method call -- there's
     // no .NET delegate to func-eval against. Only specific methods are
     // recognized for this (see EvaluateLinqPredicateMethod/
-    // EvaluateLinqWhereMethod); anything else is a clear "not supported"
-    // error rather than proceeding into the normal WalkMethods/
-    // WalkExtensionMethods dispatch below, which would just fail to find a
-    // real overload taking a delegate anyway.
+    // EvaluateLinqWhereMethod/EvaluateLinqSelectMethod); anything else is
+    // a clear "not supported" error rather than proceeding into the
+    // normal WalkMethods/WalkExtensionMethods dispatch below, which would
+    // just fail to find a real overload taking a delegate anyway.
     if (std::any_of(lambdaArgs.begin(), lambdaArgs.end(), [](const std::string &s) { return !s.empty(); }))
     {
         if (argCount != 1 || lambdaArgs.at(0).empty())
         {
-            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First/Where";
+            output = "error: lambda expressions are only supported as the single argument to Any/All/Count/First/Where/Select";
             return E_NOTIMPL;
         }
         evalStack.front().ResetEntry();
         if (funcName == "Where")
         {
             return EvaluateLinqWhereMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+        }
+        if (funcName == "Select")
+        {
+            return EvaluateLinqSelectMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
         }
         return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
     }

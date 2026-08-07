@@ -919,6 +919,26 @@ HRESULT Evaluator::WalkMethods(ICorDebugType *pInputType, bool walkBaseType, ICo
                                const Evaluator::WalkMethodsCallback &cb)
 {
     HRESULT Status = S_OK;
+
+    // Array types (T[]) have no associated ICorDebugClass/mdTypeDef of their
+    // own -- ICorDebugType::GetClass() fails for them, same as it would for
+    // any other non-class/valuetype element type. Previously that failure
+    // propagated straight out of this function via IfFailRet below, which
+    // callers (e.g. EvalStackMachine's method-call handling) treat as a hard
+    // evaluation error rather than "no instance method found here" -- so it
+    // never got a chance to fall back to WalkExtensionMethods, and every
+    // method call on an array (`array.First()`, or any other extension
+    // method) failed outright instead of being resolved as an extension
+    // method. Skip straight to the same "nothing found on this type" exit
+    // the loop below reaches when it walks off the end of the base-type
+    // chain, so the caller's existing extension-method fallback runs.
+    CorElementType inputElemType = ELEMENT_TYPE_MAX;
+    IfFailRet(pInputType->GetType(&inputElemType));
+    if (inputElemType == ELEMENT_TYPE_SZARRAY || inputElemType == ELEMENT_TYPE_ARRAY)
+    {
+        return S_OK;
+    }
+
     pInputType->AddRef();
     ToRelease<ICorDebugType> trInputType(pInputType);
 
@@ -2477,6 +2497,33 @@ HRESULT Evaluator::WalkExtensionMethods(ICorDebugType *pInputType, const std::st
     std::unordered_set<std::string> allIfaceTypeNames;
     auto fillIfaceTypeNames = [&]() -> HRESULT
     {
+        // Single-dimensional zero-based arrays (T[]) implement these BCL
+        // collection interfaces at the CLR level, but -- unlike ordinary
+        // classes/valuetypes -- have no ICorDebugClass/mdTypeDef of their
+        // own to enumerate interface impls from (ICorDebugType::GetClass()
+        // fails for array types, same reason WalkMethods() has to
+        // special-case them), so the metadata-walk path below can't be used
+        // for them. Names are in the same open-generic metadata format
+        // (e.g. the backtick-arity suffix) that this same lookup already
+        // produces for ordinary generic collections such as List<T>.
+        if (elemType == ELEMENT_TYPE_SZARRAY)
+        {
+            for (const char *ifaceName : {
+                     "System.Collections.Generic.IList`1",
+                     "System.Collections.Generic.ICollection`1",
+                     "System.Collections.Generic.IEnumerable`1",
+                     "System.Collections.Generic.IReadOnlyList`1",
+                     "System.Collections.Generic.IReadOnlyCollection`1",
+                     "System.Collections.IList",
+                     "System.Collections.ICollection",
+                     "System.Collections.IEnumerable",
+                 })
+            {
+                allIfaceTypeNames.emplace(ifaceName);
+            }
+            return S_OK;
+        }
+
         ToRelease<ICorDebugClass> trClass;
         IfFailRet(pInputType->GetClass(&trClass));
         ToRelease<ICorDebugModule> trModule;
@@ -2516,7 +2563,7 @@ HRESULT Evaluator::WalkExtensionMethods(ICorDebugType *pInputType, const std::st
         trMDImport->CloseEnum(hEnum);
         return S_OK;
     };
-    if (elemType == ELEMENT_TYPE_CLASS || elemType == ELEMENT_TYPE_VALUETYPE)
+    if (elemType == ELEMENT_TYPE_CLASS || elemType == ELEMENT_TYPE_VALUETYPE || elemType == ELEMENT_TYPE_SZARRAY)
     {
         IfFailRet(fillIfaceTypeNames());
     }
@@ -2561,7 +2608,7 @@ HRESULT Evaluator::WalkExtensionMethods(ICorDebugType *pInputType, const std::st
                 continue;
             }
 
-            if (elemType == ELEMENT_TYPE_CLASS || elemType == ELEMENT_TYPE_VALUETYPE)
+            if (elemType == ELEMENT_TYPE_CLASS || elemType == ELEMENT_TYPE_VALUETYPE || elemType == ELEMENT_TYPE_SZARRAY)
             {
                 if (allIfaceTypeNames.find(argElementTypes.at(0).metadataTypeName) == allIfaceTypeNames.end())
                 {

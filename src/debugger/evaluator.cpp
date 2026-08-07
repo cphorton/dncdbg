@@ -71,6 +71,22 @@ std::string IndicesToStr(const std::vector<uint32_t> &ind, const std::vector<uin
     return ss.str();
 }
 
+// Used to synthesize System.Array's real Length/Rank members for array
+// values in WalkMembers, mirroring the pattern eval stack machine's
+// CreateBooleanValue/CreateNullValue use for building a standalone value
+// out of thin air (not read out of the target's memory via metadata).
+HRESULT CreateInt32Value(ICorDebugThread *pThread, int32_t value, ICorDebugValue **ppValue)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugEval> trEval;
+    IfFailRet(pThread->CreateEval(&trEval));
+    IfFailRet(trEval->CreateValue(ELEMENT_TYPE_I4, nullptr, ppValue));
+
+    ToRelease<ICorDebugGenericValue> trGenValue;
+    IfFailRet((*ppValue)->QueryInterface(IID_ICorDebugGenericValue, reinterpret_cast<void **>(&trGenValue)));
+    return trGenValue->SetValue(static_cast<void *>(&value));
+}
+
 using WalkFieldsCallback = std::function<HRESULT(mdFieldDef)>;
 using WalkPropertiesCallback = std::function<HRESULT(mdProperty)>;
 
@@ -1365,6 +1381,36 @@ HRESULT Evaluator::WalkMembers(ICorDebugValue *pInputValue, ICorDebugThread *pTh
                     return S_OK;
                 }
                 IncIndices(dims, ind);
+            }
+
+            // Array values previously only ever exposed their "[i]" index
+            // pseudo-members here and returned before reaching the general
+            // member walk below (which walks a type's real fields/properties
+            // via metadata and doesn't work for array types anyway, since
+            // they aren't declared through an ordinary mdTypeDef the way
+            // user classes are). That meant `array.Length`/`array.Rank`
+            // could never resolve through FollowFields, and completion
+            // candidates for `array.` had nothing real to offer. Synthesize
+            // the two real members every array has, same as MSVS's C#
+            // debugger shows.
+            auto getLength = [&](ICorDebugValue **ppResultValue, std::string *) -> HRESULT
+            {
+                return CreateInt32Value(pThread, static_cast<int32_t>(cElements), ppResultValue);
+            };
+            IfFailRet(cb(nullptr, false, "Length", getLength, nullptr));
+            if (Status == S_CAN_EXIT)
+            {
+                return S_OK;
+            }
+
+            auto getRank = [&](ICorDebugValue **ppResultValue, std::string *) -> HRESULT
+            {
+                return CreateInt32Value(pThread, static_cast<int32_t>(nRank), ppResultValue);
+            };
+            IfFailRet(cb(nullptr, false, "Rank", getRank, nullptr));
+            if (Status == S_CAN_EXIT)
+            {
+                return S_OK;
             }
 
             return S_OK;

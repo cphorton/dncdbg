@@ -186,6 +186,27 @@ HRESULT EvaluateLinqPredicateMethod(const std::string &funcName, const std::stri
     uint32_t cElements = 0;
     IfFailRet(trArrayValue->GetCount(&cElements));
 
+    // Each element potentially costs one real func-eval (the lambda body,
+    // e.g. a record auto-property getter). Every func-eval has its own 5s
+    // (+5s abort-wait) timeout in EvalWaiter::WaitEvalResult, and on
+    // CoreCLR a timed-out eval that then fails to abort cleanly leaves the
+    // whole debuggee process in a broken state for the rest of the session
+    // (see the "Fatal error, eval abort failed" path there) -- not
+    // recoverable short of restarting the debug session. That risk exists
+    // for any single slow func-eval, lambda or not, but iterating a large
+    // collection multiplies how many chances we take. Cap it so a huge
+    // collection can't turn one QuickWatch expression into hundreds of
+    // func-evals and hundreds of chances to hit that failure mode.
+    static constexpr uint32_t kMaxLambdaPredicateElements = 200;
+    if (cElements > kMaxLambdaPredicateElements)
+    {
+        output = "error: '" + funcName + "' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaPredicateElements) + " elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+
     uint32_t matchCount = 0;
     bool allTrue = true;
     bool anyTrue = false;

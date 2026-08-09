@@ -1755,6 +1755,66 @@ std::vector<std::string> SplitFQDisplayTypeName(const std::string &displayTypeNa
     return identifiers;
 }
 
+// FindTypeInModule (below) only ever matches a fully namespace-qualified
+// metadata name (e.g. "System.Guid") -- there's no notion here of the
+// evaluated expression's `using` directives the way Roslyn's real binder
+// has, so a bare, wholly-unqualified reference to a common BCL type (e.g.
+// `Guid` instead of `System.Guid`) fails outright even though the type is
+// perfectly loaded and unambiguous. This is a narrower, last-resort
+// fallback: search every top-level (non-nested) type in one module for one
+// whose short name (the part after the last '.') matches `metadataName`
+// exactly. Nested types are deliberately skipped -- a bare reference to a
+// nested type without its enclosing type qualified isn't valid C# outside
+// the enclosing type itself, which is handled separately
+// (Evaluator::FollowNestedFindType) -- and, like FindTypeInModule's own
+// exact-match search, this doesn't attempt cross-module ambiguity
+// detection: the first match found (module enumeration order) wins.
+namespace
+{
+
+HRESULT FindTypeByShortNameInModule(ICorDebugModule *pModule, const std::string &metadataName, mdTypeDef &typeToken)
+{
+    typeToken = mdTypeDefNil;
+
+    HRESULT Status = S_OK;
+    ToRelease<IUnknown> trUnknown;
+    IfFailRet(pModule->GetMetaDataInterface(IID_IMetaDataImport, &trUnknown));
+    ToRelease<IMetaDataImport> trMDImport;
+    IfFailRet(trUnknown->QueryInterface(IID_IMetaDataImport, reinterpret_cast<void **>(&trMDImport)));
+
+    HCORENUM hTypeEnum = nullptr;
+    mdTypeDef enumTypeDef = mdTypeDefNil;
+    ULONG fetched = 0;
+    while (SUCCEEDED(trMDImport->EnumTypeDefs(&hTypeEnum, &enumTypeDef, 1, &fetched)) && fetched != 0)
+    {
+        DWORD flags = 0;
+        if (FAILED(trMDImport->GetTypeDefProps(enumTypeDef, nullptr, 0, nullptr, &flags, nullptr)) ||
+            IsTdNested(flags))
+        {
+            continue;
+        }
+
+        std::string fullMetadataName;
+        if (FAILED(MetadataHelpers::GetFQMDTypeNameByToken(enumTypeDef, trMDImport, fullMetadataName)))
+        {
+            continue;
+        }
+
+        const size_t dotPos = fullMetadataName.find_last_of('.');
+        const std::string shortName = dotPos == std::string::npos ? fullMetadataName : fullMetadataName.substr(dotPos + 1);
+        if (shortName == metadataName)
+        {
+            typeToken = enumTypeDef;
+            break;
+        }
+    }
+    trMDImport->CloseEnum(hTypeEnum);
+
+    return typeToken == mdTypeDefNil ? E_FAIL : S_OK;
+}
+
+} // unnamed namespace
+
 HRESULT FindType(const std::vector<std::string> &identifiers, int &nextIdentifier, ICorDebugThread *pThread,
                  ICorDebugModule *pModule, ICorDebugType **ppType)
 {
@@ -1785,6 +1845,35 @@ HRESULT FindType(const std::vector<std::string> &identifiers, int &nextIdentifie
 
                 return S_OK; // Return with success to continue walk.
             }));
+
+        // A single, wholly-unqualified identifier that didn't match any
+        // module's own namespace-qualified metadata name exactly (e.g.
+        // bare `Guid` instead of `System.Guid`) -- see
+        // FindTypeByShortNameInModule's comment above for why this exists
+        // and what it deliberately doesn't attempt. Only tried when
+        // nothing else is left to qualify it: a genuinely multi-part chain
+        // that still failed (`Foo.Bar`) is a real error, not a guess.
+        if (typeToken == mdTypeDefNil &&
+            identifiers.size() - static_cast<size_t>(nextIdentifier) == 1)
+        {
+            std::string metadataIdentifier;
+            MetadataHelpers::ConvertDisplayToMetadataName(identifiers.at(nextIdentifier), metadataIdentifier);
+
+            IfFailRet(Modules::ForEachModule(pThread,
+                [&](ICorDebugModule *pModule) -> HRESULT
+                {
+                    if (SUCCEEDED(FindTypeByShortNameInModule(pModule, metadataIdentifier, typeToken)))
+                    {
+                        pModule->AddRef();
+                        trTypeModule = pModule;
+                        nextIdentifier++;
+                        assert(typeToken != mdTypeDefNil);
+                        return S_CAN_EXIT; // Fast exit from the loop.
+                    }
+
+                    return S_OK; // Return with success to continue walk.
+                }));
+        }
     }
     else
     {

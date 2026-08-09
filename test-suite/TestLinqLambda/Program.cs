@@ -113,6 +113,29 @@ class Program
                 Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId, "{TestLinqLambda.Item[1]}", "TestLinqLambda.Item[]",
                     "items.Where(x => x.Id == new Guid(\"22222222-2222-2222-2222-222222222222\"))");
 
+                // GroupBy: materializes System.Tuple<TKey, TSource[]>[] --
+                // not a struct like KeyValuePair (see the function comment
+                // above EvaluateLinqGroupByMethod in evalstackmachine.cpp
+                // for why a struct doesn't work here: the same struct-
+                // array-creation CoreCLR limitation documented above).
+                // Values 1,2,3 % 2 -> two groups: key 1 = {1,3}, key 0 = {2}.
+                Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId,
+                    "{System.Tuple<int, TestLinqLambda.Item[]>[2]}", "System.Tuple<int, TestLinqLambda.Item[]>[]",
+                    "items.GroupBy(x => x.Value % 2)");
+                Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId, "1", "int", "items.GroupBy(x => x.Value % 2)[0].Item1");
+                Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId,
+                    "{TestLinqLambda.Item[2]}", "TestLinqLambda.Item[]", "items.GroupBy(x => x.Value % 2)[0].Item2");
+                Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId, "2", "int", "items.GroupBy(x => x.Value % 2).Length");
+
+                // GroupBy chained with further LINQ on the group array itself.
+                Context.GetAndCheckValue(@"__FILE__:__LINE__", frameId, "{int[2]}", "int[]",
+                    "items.GroupBy(x => x.Value % 2).Select(g => g.Item1)");
+
+                // Struct key (DateOnly) -- rejected the same way OrderBy
+                // rejects it, reusing ExtractOrderByKey/IsSupportedOrderByKeyType.
+                Context.CheckErrorAtRequest(@"__FILE__:__LINE__", frameId, "items.GroupBy(x => x.Date)",
+                    "error: 'GroupBy' only supports a numeric, bool, char, or string key selector result");
+
                 Context.Continue(@"__FILE__:__LINE__");
             });
 

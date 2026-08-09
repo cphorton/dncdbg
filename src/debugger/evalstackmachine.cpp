@@ -1356,7 +1356,7 @@ bool IsSupportedOrderByKeyType(CorElementType elemType)
 // file), which is both slower and considerably riskier than what this
 // does instead -- extract once per element, then sort entirely in C++
 // with no further func-evals at all.
-HRESULT ExtractOrderByKey(ICorDebugValue *pValue, OrderByKey &key, std::string &output)
+HRESULT ExtractOrderByKey(const std::string &callerMethodName, ICorDebugValue *pValue, OrderByKey &key, std::string &output)
 {
     HRESULT Status = S_OK;
     ToRelease<ICorDebugValue> trDeref;
@@ -1364,7 +1364,7 @@ HRESULT ExtractOrderByKey(ICorDebugValue *pValue, OrderByKey &key, std::string &
     IfFailRet(DereferenceAndUnboxValue(pValue, &trDeref, &isNull));
     if (isNull == TRUE || trDeref == nullptr)
     {
-        output = "error: 'OrderBy' key selector returned null";
+        output = "error: '" + callerMethodName + "' key selector returned null";
         return E_INVALIDARG;
     }
 
@@ -1373,7 +1373,7 @@ HRESULT ExtractOrderByKey(ICorDebugValue *pValue, OrderByKey &key, std::string &
 
     if (!IsSupportedOrderByKeyType(elemType))
     {
-        output = "error: 'OrderBy' only supports a numeric, bool, char, or string key selector result";
+        output = "error: '" + callerMethodName + "' only supports a numeric, bool, char, or string key selector result";
         return E_NOTIMPL;
     }
 
@@ -1436,6 +1436,27 @@ HRESULT ExtractOrderByKey(ICorDebugValue *pValue, OrderByKey &key, std::string &
             return E_UNEXPECTED; // unreachable -- IsSupportedOrderByKeyType already filtered this
     }
     return S_OK;
+}
+
+// Used by EvaluateLinqGroupByMethod below to bucket elements -- same
+// key-type restriction as ExtractOrderByKey (both call sites for the same
+// underlying reason: comparing two arbitrary .NET values generically
+// needs Equals()/CompareTo() via func-eval).
+bool OrderByKeysEqual(const OrderByKey &lhs, const OrderByKey &rhs)
+{
+    if (lhs.elemType != rhs.elemType)
+    {
+        return false;
+    }
+    if (lhs.elemType == ELEMENT_TYPE_STRING)
+    {
+        return lhs.strValue == rhs.strValue;
+    }
+    if (lhs.elemType == ELEMENT_TYPE_R4 || lhs.elemType == ELEMENT_TYPE_R8)
+    {
+        return lhs.doubleValue == rhs.doubleValue;
+    }
+    return lhs.intValue == rhs.intValue;
 }
 
 // OrderBy, alongside EvaluateLinqWhereMethod above. Filters nothing --
@@ -1533,7 +1554,7 @@ HRESULT EvaluateLinqOrderByMethod(const std::string &lambdaBody, ICorDebugValue 
 
         OrderByKey key;
         std::string keyOutput;
-        Status = ExtractOrderByKey(trKeyResult, key, keyOutput);
+        Status = ExtractOrderByKey("OrderBy", trKeyResult, key, keyOutput);
         if (FAILED(Status))
         {
             output = keyOutput;
@@ -1623,6 +1644,480 @@ HRESULT EvaluateLinqOrderByMethod(const std::string &lambdaBody, ICorDebugValue 
 
         IfFailRet(CopyValue(trSrcElement, trDstElement, elemTypeSrc, elemTypeDst));
     }
+
+    resultEntry.trValue = trNewArrayValue.Detach();
+    return S_OK;
+}
+
+struct GroupByGroup
+{
+    OrderByKey key;
+    std::vector<uint32_t> indices;
+};
+
+// GroupBy, alongside the other Linq* functions above. Real C# GroupBy
+// returns IEnumerable<IGrouping<TKey, TSource>> -- IGrouping's actual
+// runtime type (System.Linq.Lookup<,>.Grouping) is an internal
+// implementation detail with no public constructor, not something that
+// can safely be constructed by hand via func-eval without depending on
+// CoreCLR-version-specific internal layout. Materializes a real, always-
+// constructible BCL type instead: System.Tuple<TKey, TSource[]>[], one
+// entry per distinct key -- .Item1 holds the group key, .Item2 holds the
+// group's matched elements as a real array, both readable in the
+// debugger exactly like any other object/array result.
+//
+// Specifically System.Tuple (a class), not the newer, more idiomatic
+// System.ValueTuple or System.Collections.Generic.KeyValuePair (both
+// structs) -- confirmed live that either one fails to array-ify with the
+// exact same struct-array-creation CoreCLR/mscordbi limitation the
+// comment above DereferenceArrayEvalResult documents (a non-primitive
+// value-type array element throws ArgumentOutOfRangeException inside
+// NewParameterizedArray, unconditionally, regardless of whether the type
+// itself is otherwise perfectly constructible). Tuple sidesteps this
+// entirely by being a reference type.
+//
+// Like OrderBy, needs an equality comparison rather than full ordering,
+// but the same underlying problem applies -- comparing two arbitrary
+// .NET values generically needs Equals() via func-eval, once per
+// (element, existing-group) check -- so key selector results are
+// restricted the same way OrderBy's are, reusing OrderByKey/
+// ExtractOrderByKey/OrderByKeysEqual directly. Pass 1 computes and
+// buckets keys; groups are emitted in first-occurrence order and each
+// group's own elements stay in source order, matching LINQ's documented
+// GroupBy guarantee, since buckets are only ever appended to in a single
+// source-order pass, never reordered.
+//
+// Once bucketed, two throwaway probes (same "materialize/evaluate once,
+// discard, do the real work uniformly afterward" trick Select's own
+// probe uses) discover the two live ICorDebugTypes needed to build
+// Tuple<TKey, TSource[]>'s parameterized ICorDebugType and find its
+// constructor: a zero-length TSource[] for the array type, and one extra
+// key-selector evaluation for the key type. There's no user-typed
+// "Tuple<...>" source text here for GetFrontStackEntryType-style
+// resolution to parse generic arguments out of (unlike
+// ObjectCreationExpression), so the unparameterized type is found by its
+// plain metadata name and instantiated directly via
+// ICorDebugClass2::GetParameterizedType, the same API
+// metadata/helpers.cpp's file-local CreateParameterizedType (used by the
+// unrelated DebuggerTypeProxy machinery) calls internally.
+//
+// The main fill loop then reprocesses every group for real: builds its
+// TSource[] array, re-evaluates the key selector against the group's
+// first element for a live key value, calls the constructor, and copies
+// the constructed Tuple into the destination -- re-dereferencing the
+// destination array fresh each iteration (like EvaluateLinqSelectMany
+// Method's loop, not EvaluateLinqWhereMethod's single dereference) since
+// each iteration's own array-build/key-eval/constructor-call func-evals
+// can neuter a previous iteration's dereferenced handle.
+HRESULT EvaluateLinqGroupByMethod(const std::string &lambdaBody, ICorDebugValue *pReceiver,
+                                  EvalStackEntry &resultEntry, std::string &output, EvalData &ed)
+{
+    HRESULT Status = S_OK;
+    ToRelease<ICorDebugValue> trDerefReceiver;
+    BOOL isNull = FALSE;
+    IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiver, &isNull));
+    if (isNull == TRUE || trDerefReceiver == nullptr)
+    {
+        output = "error: Object reference not set to an instance of an object";
+        return E_INVALIDARG;
+    }
+
+    ToRelease<ICorDebugArrayValue> trArrayValue;
+    if (FAILED(trDerefReceiver->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValue))))
+    {
+        output = "error: 'GroupBy' with a lambda argument is only supported on arrays";
+        return E_NOTIMPL;
+    }
+
+    uint32_t cElements = 0;
+    IfFailRet(trArrayValue->GetCount(&cElements));
+    if (cElements > kMaxLambdaMethodElements)
+    {
+        output = "error: 'GroupBy' with a lambda argument supports at most " +
+                 std::to_string(kMaxLambdaMethodElements) + " elements (collection has " +
+                 std::to_string(cElements) + "); each element costs a real func-eval and a timed-out "
+                 "eval can corrupt the debug session";
+        return E_NOTIMPL;
+    }
+    if (cElements == 0)
+    {
+        output = "error: 'GroupBy' with a lambda argument on an empty sequence is not supported "
+                 "(cannot determine the result element type without at least one element)";
+        return E_NOTIMPL;
+    }
+
+    // Source element type, for each group's own TSource[] array -- same
+    // as EvaluateLinqWhereMethod reads it from the receiver's own type.
+    ToRelease<ICorDebugValue2> trReceiverValue2;
+    IfFailRet(trArrayValue->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trReceiverValue2)));
+    ToRelease<ICorDebugType> trArrayType;
+    IfFailRet(trReceiverValue2->GetExactType(&trArrayType));
+    ToRelease<ICorDebugType> trSourceElementType;
+    IfFailRet(trArrayType->GetFirstTypeParameter(&trSourceElementType));
+
+    std::vector<GroupByGroup> groups;
+
+    ICorDebugValue *const savedForcedThisValue = ed.pForcedThisValue;
+
+    // Pass 1: compute and bucket keys -- see the function comment above.
+    for (uint32_t i = 0; i < cElements && Status == S_OK; ++i)
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverIter;
+        BOOL isNullIter = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverIter, &isNullIter)) ||
+            isNullIter == TRUE || trDerefReceiverIter == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueIter;
+        if (FAILED(Status = trDerefReceiverIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueIter))))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trElement;
+        if (FAILED(Status = trArrayValueIter->GetElementAtPosition(i, &trElement)))
+        {
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trKeyResult;
+        std::string evalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trElement.GetPtr(), &trKeyResult, evalOutput);
+        if (FAILED(Status))
+        {
+            output = evalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for element " + std::to_string(i))
+                : evalOutput;
+            break;
+        }
+
+        OrderByKey key;
+        std::string keyOutput;
+        Status = ExtractOrderByKey("GroupBy", trKeyResult, key, keyOutput);
+        if (FAILED(Status))
+        {
+            output = keyOutput;
+            break;
+        }
+
+        if (!groups.empty() && key.elemType != groups.front().key.elemType)
+        {
+            output = "error: 'GroupBy' key selector must return the same type for every element";
+            Status = E_INVALIDARG;
+            break;
+        }
+
+        auto existingGroup = std::find_if(groups.begin(), groups.end(),
+            [&key](const GroupByGroup &g) { return OrderByKeysEqual(g.key, key); });
+        if (existingGroup == groups.end())
+        {
+            groups.push_back(GroupByGroup{std::move(key), std::vector<uint32_t>{i}});
+        }
+        else
+        {
+            existingGroup->indices.push_back(i);
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
+
+    // Probe 1: a throwaway zero-length TSource[] purely to read back its
+    // own exact type (Select's probe trick) -- avoids entangling this
+    // type discovery with building any *real* group's array below.
+    ToRelease<ICorDebugValue> trProbeArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trSourceElementType, 0, &trProbeArrayValue));
+    ToRelease<ICorDebugValue> trDerefProbeArray;
+    BOOL isNullProbeArray = FALSE;
+    IfFailRet(DereferenceArrayEvalResult(trProbeArrayValue, &trDerefProbeArray, &isNullProbeArray));
+    if (isNullProbeArray == TRUE || trDerefProbeArray == nullptr)
+    {
+        output = "error: failed to create the result array";
+        return E_UNEXPECTED;
+    }
+    ToRelease<ICorDebugValue2> trProbeArrayValue2;
+    IfFailRet(trDerefProbeArray->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trProbeArrayValue2)));
+    ToRelease<ICorDebugType> trGroupArrayType;
+    IfFailRet(trProbeArrayValue2->GetExactType(&trGroupArrayType));
+
+    // Probe 2: re-evaluate the key selector against the first group's
+    // first element purely to read the key's own exact type; the value
+    // itself is discarded the same way Select's probe result is -- it
+    // will be neutered by the constructor calls below regardless, and is
+    // re-computed for real (per group) in the fill loop.
+    ToRelease<ICorDebugType> trKeyType;
+    {
+        ToRelease<ICorDebugValue> trDerefReceiverProbe;
+        BOOL isNullProbe = FALSE;
+        IfFailRet(DereferenceAndUnboxValue(pReceiver, &trDerefReceiverProbe, &isNullProbe));
+        if (isNullProbe == TRUE || trDerefReceiverProbe == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            return E_INVALIDARG;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueProbe;
+        IfFailRet(trDerefReceiverProbe->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueProbe)));
+
+        ToRelease<ICorDebugValue> trProbeElement;
+        IfFailRet(trArrayValueProbe->GetElementAtPosition(groups.front().indices.front(), &trProbeElement));
+
+        ToRelease<ICorDebugValue> trKeyProbeResult;
+        std::string evalOutput;
+        IfFailRet(ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                           trProbeElement.GetPtr(), &trKeyProbeResult, evalOutput));
+        ed.pForcedThisValue = savedForcedThisValue;
+
+        ToRelease<ICorDebugValue> trDerefKeyProbe;
+        BOOL isNullKeyProbe = FALSE;
+        IfFailRet(DereferenceAndUnboxValue(trKeyProbeResult, &trDerefKeyProbe, &isNullKeyProbe));
+        ToRelease<ICorDebugValue2> trKeyProbeValue2;
+        IfFailRet(trDerefKeyProbe->QueryInterface(IID_ICorDebugValue2, reinterpret_cast<void **>(&trKeyProbeValue2)));
+        IfFailRet(trKeyProbeValue2->GetExactType(&trKeyType));
+    }
+
+    // Resolve System.Tuple<TKey, TSource[]>'s ICorDebugClass by its plain
+    // metadata name (no "<...>" to parse -- see the function comment
+    // above for why this can't go through GetFrontStackEntryType/
+    // MetadataHelpers::FindType's own generic-argument handling), then
+    // build the parameterized instantiation directly from the two live
+    // types just discovered.
+    ToRelease<ICorDebugModule> trTupleModule;
+    IfFailRet(MetadataHelpers::FindTypeModule({"System", "Tuple`2"}, ed.pThread, &trTupleModule));
+    ToRelease<IUnknown> trTupleUnknown;
+    IfFailRet(trTupleModule->GetMetaDataInterface(IID_IMetaDataImport, &trTupleUnknown));
+    ToRelease<IMetaDataImport> trTupleMDImport;
+    IfFailRet(trTupleUnknown->QueryInterface(IID_IMetaDataImport, reinterpret_cast<void **>(&trTupleMDImport)));
+    mdTypeDef tupleTypeDef = mdTypeDefNil;
+    IfFailRet(trTupleMDImport->FindTypeDefByName(to_utf16("System.Tuple`2").c_str(), mdTypeDefNil, &tupleTypeDef));
+    ToRelease<ICorDebugClass> trTupleClass;
+    IfFailRet(trTupleModule->GetClassFromToken(tupleTypeDef, &trTupleClass));
+    ToRelease<ICorDebugClass2> trTupleClass2;
+    IfFailRet(trTupleClass->QueryInterface(IID_ICorDebugClass2, reinterpret_cast<void **>(&trTupleClass2)));
+
+    std::array<ICorDebugType *, 2> tupleTypeArgs{trKeyType.GetPtr(), trGroupArrayType.GetPtr()};
+    ToRelease<ICorDebugType> trTupleType;
+    IfFailRet(trTupleClass2->GetParameterizedType(ELEMENT_TYPE_CLASS, static_cast<uint32_t>(tupleTypeArgs.size()), tupleTypeArgs.data(), &trTupleType));
+
+    // Tuple<T1, T2> has exactly one public 2-arg constructor -- no
+    // overload resolution needed, unlike ObjectCreationExpression's
+    // general case.
+    ToRelease<ICorDebugFunction> trTupleCtor;
+    IfFailRet(Evaluator::WalkMethods(trTupleType, false, nullptr,
+        [&](bool isStatic, const std::string &methodName, Evaluator::ReturnElementType &,
+           std::vector<SigElementType> &methodArgs, const Evaluator::GetFunctionCallback &getFunction) -> HRESULT
+        {
+            if (isStatic || methodName != ".ctor" || methodArgs.size() != 2)
+            {
+                return S_OK; // Return with success to continue walk.
+            }
+
+            IfFailRet(getFunction(&trTupleCtor));
+            return S_CAN_EXIT; // Fast exit from the loop.
+        }));
+
+    if (trTupleCtor == nullptr)
+    {
+        output = "error: 'GroupBy' could not find Tuple's constructor";
+        return E_UNEXPECTED;
+    }
+
+    // Tuple<,>'s constructor is itself non-generic, but the *type* it's
+    // constructed on is generic -- ICorDebugEval2::NewParameterizedObject
+    // (via EvalExec::CallConstructor) needs the type's own generic type
+    // arguments regardless, the same way ObjectCreationExpression passes
+    // them for e.g. `new List<int>()`. Metadata, not a runtime value, so
+    // safe to compute once and reuse for every group's constructor call
+    // in the fill loop below.
+    std::vector<ToRelease<ICorDebugType>> trTupleTypeParams;
+    ToRelease<ICorDebugTypeEnum> trTupleTypeEnum;
+    if (SUCCEEDED(trTupleType->EnumerateTypeParameters(&trTupleTypeEnum)))
+    {
+        ICorDebugType *pCurType = nullptr;
+        ULONG fetched = 0;
+        while (SUCCEEDED(trTupleTypeEnum->Next(1, &pCurType, &fetched)) && fetched == 1)
+        {
+            trTupleTypeParams.emplace_back(pCurType);
+        }
+    }
+
+    ToRelease<ICorDebugValue> trNewArrayValue;
+    IfFailRet(ed.pEvalExec->NewArray(ed.pThread, trTupleType, static_cast<uint32_t>(groups.size()), &trNewArrayValue));
+
+    // Main fill loop: reprocess every group for real (including the
+    // first, whose array/key were only ever probed above, not kept) --
+    // see the function comment above for why the destination array needs
+    // re-dereferencing fresh every iteration here, unlike
+    // EvaluateLinqWhereMethod's single dereference.
+    for (size_t g = 0; g < groups.size() && Status == S_OK; ++g)
+    {
+        const GroupByGroup &group = groups.at(g);
+        const auto groupCount = static_cast<uint32_t>(group.indices.size());
+
+        // Build this group's own TSource[] array.
+        ToRelease<ICorDebugValue> trGroupArrayValue;
+        if (FAILED(Status = ed.pEvalExec->NewArray(ed.pThread, trSourceElementType, groupCount, &trGroupArrayValue)))
+        {
+            break;
+        }
+        ToRelease<ICorDebugValue> trDerefGroupArray;
+        BOOL isNullGroupArray = FALSE;
+        if (FAILED(Status = DereferenceArrayEvalResult(trGroupArrayValue, &trDerefGroupArray, &isNullGroupArray)) ||
+            isNullGroupArray == TRUE || trDerefGroupArray == nullptr)
+        {
+            output = "error: failed to create the result array";
+            Status = E_UNEXPECTED;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trGroupArray;
+        if (FAILED(Status = trDerefGroupArray->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trGroupArray))))
+        {
+            output = "error: 'GroupBy' with a lambda argument could not create the result array for this "
+                     "element type (this can happen for non-primitive value types)";
+            Status = E_NOTIMPL;
+            break;
+        }
+
+        ToRelease<ICorDebugValue> trDerefReceiverFill;
+        BOOL isNullFill = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverFill, &isNullFill)) ||
+            isNullFill == TRUE || trDerefReceiverFill == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueFill;
+        if (FAILED(Status = trDerefReceiverFill->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueFill))))
+        {
+            break;
+        }
+
+        for (uint32_t j = 0; j < groupCount && Status == S_OK; ++j)
+        {
+            ToRelease<ICorDebugValue> trSrcElement;
+            if (FAILED(Status = trArrayValueFill->GetElementAtPosition(group.indices.at(j), &trSrcElement)))
+            {
+                break;
+            }
+            ToRelease<ICorDebugValue> trDstElement;
+            if (FAILED(Status = trGroupArray->GetElementAtPosition(j, &trDstElement)))
+            {
+                break;
+            }
+
+            CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+            IfFailRet(trSrcElement->GetType(&elemTypeSrc));
+            CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+            IfFailRet(trDstElement->GetType(&elemTypeDst));
+
+            if (FAILED(Status = CopyValue(trSrcElement, trDstElement, elemTypeSrc, elemTypeDst)))
+            {
+                output = "error: failed to copy element " + std::to_string(j) + " into group " + std::to_string(g);
+                break;
+            }
+        }
+        if (FAILED(Status))
+        {
+            break;
+        }
+
+        // Re-evaluate the key selector against this group's first
+        // (original) element for a live key value -- see the function
+        // comment above.
+        ToRelease<ICorDebugValue> trDerefReceiverKey;
+        BOOL isNullKey = FALSE;
+        if (FAILED(Status = DereferenceAndUnboxValue(pReceiver, &trDerefReceiverKey, &isNullKey)) ||
+            isNullKey == TRUE || trDerefReceiverKey == nullptr)
+        {
+            output = "error: Object reference not set to an instance of an object";
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trArrayValueKey;
+        if (FAILED(Status = trDerefReceiverKey->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trArrayValueKey))))
+        {
+            break;
+        }
+        ToRelease<ICorDebugValue> trKeyElement;
+        if (FAILED(Status = trArrayValueKey->GetElementAtPosition(group.indices.front(), &trKeyElement)))
+        {
+            break;
+        }
+        ToRelease<ICorDebugValue> trKeyValue;
+        std::string keyEvalOutput;
+        Status = ed.pEvalStackMachine->EvaluateExpression(ed.pThread, ed.frameLevel, lambdaBody, ed.specifier,
+                                                          trKeyElement.GetPtr(), &trKeyValue, keyEvalOutput);
+        if (FAILED(Status))
+        {
+            output = keyEvalOutput.empty()
+                ? ("error: failed to evaluate lambda body '" + lambdaBody + "' for group " + std::to_string(g))
+                : keyEvalOutput;
+            break;
+        }
+
+        // Build the Tuple<TKey, TSource[]> for this group. The group
+        // array's func-eval result (trGroupArrayValue, not the
+        // dereferenced trGroupArray) is what a reference-typed
+        // constructor argument needs -- matches how every other argument
+        // value in this file is passed by its own func-eval result, not
+        // a QI'd interface on it.
+        std::array<ICorDebugValue *, 2> tupleArgs{trKeyValue.GetPtr(), trGroupArrayValue.GetPtr()};
+        ToRelease<ICorDebugValue> trTupleValue;
+        if (FAILED(Status = ed.pEvalExec->CallConstructor(ed.pThread, trTupleCtor, trTupleTypeParams,
+                                                          tupleArgs.data(), static_cast<uint32_t>(tupleArgs.size()), &trTupleValue)))
+        {
+            output = "error: failed to construct the group " + std::to_string(g) + " result";
+            break;
+        }
+
+        // Unlike EvaluateLinqWhereMethod's non-reference element copies,
+        // no DereferenceAndUnboxValue here: CopyValue's ELEMENT_TYPE_CLASS
+        // branch itself expects a *reference*-shaped source (it QIs for
+        // ICorDebugReferenceValue and copies the referenced address), the
+        // same shape GetElementAtPosition already returns for every other
+        // class-typed copy in this file -- CallConstructor's own result
+        // for a class is already reference-shaped, so fully dereferencing
+        // it here would strip exactly what CopyValue needs.
+
+        // See DereferenceArrayEvalResult's comment above EvaluateLinqWhereMethod
+        // for why this needs the narrower, reference-only dereference: the
+        // constructor call above is a func-eval that can neuter the
+        // destination array's own previously-dereferenced handle.
+        ToRelease<ICorDebugValue> trDerefNewArrayIter;
+        BOOL isNullNewArrayIter = FALSE;
+        if (FAILED(Status = DereferenceArrayEvalResult(trNewArrayValue, &trDerefNewArrayIter, &isNullNewArrayIter)) ||
+            isNullNewArrayIter == TRUE || trDerefNewArrayIter == nullptr)
+        {
+            output = "error: failed to access the result array";
+            Status = E_UNEXPECTED;
+            break;
+        }
+        ToRelease<ICorDebugArrayValue> trNewArrayIter;
+        if (FAILED(Status = trDerefNewArrayIter->QueryInterface(IID_ICorDebugArrayValue, reinterpret_cast<void **>(&trNewArrayIter))))
+        {
+            break;
+        }
+        ToRelease<ICorDebugValue> trDstGroupElement;
+        if (FAILED(Status = trNewArrayIter->GetElementAtPosition(static_cast<uint32_t>(g), &trDstGroupElement)))
+        {
+            break;
+        }
+
+        CorElementType elemTypeSrc = ELEMENT_TYPE_MAX;
+        IfFailRet(trTupleValue->GetType(&elemTypeSrc));
+        CorElementType elemTypeDst = ELEMENT_TYPE_MAX;
+        IfFailRet(trDstGroupElement->GetType(&elemTypeDst));
+
+        if (FAILED(Status = CopyValue(trTupleValue, trDstGroupElement, elemTypeSrc, elemTypeDst)))
+        {
+            output = "error: failed to store group " + std::to_string(g) + " result";
+            break;
+        }
+    }
+
+    ed.pForcedThisValue = savedForcedThisValue;
+    IfFailRet(Status);
 
     resultEntry.trValue = trNewArrayValue.Detach();
     return S_OK;
@@ -2156,7 +2651,7 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
         if (argCount != 1 || lambdaArgs.at(0).empty())
         {
             output = "error: lambda expressions are only supported as the single argument to "
-                     "Any/All/Count/First/Where/Select/SelectMany/OrderBy";
+                     "Any/All/Count/First/Where/Select/SelectMany/OrderBy/GroupBy";
             return E_NOTIMPL;
         }
         evalStack.front().ResetEntry();
@@ -2175,6 +2670,10 @@ HRESULT InvocationExpression(const Parser::Opcode &opcode, std::list<EvalStackEn
         if (funcName == "OrderBy")
         {
             return EvaluateLinqOrderByMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
+        }
+        if (funcName == "GroupBy")
+        {
+            return EvaluateLinqGroupByMethod(lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
         }
         return EvaluateLinqPredicateMethod(funcName, lambdaArgs.at(0), trValue.GetPtr(), evalStack.front(), output, ed);
     }

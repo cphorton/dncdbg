@@ -574,10 +574,21 @@ HRESULT CopyValue(ICorDebugValue *pSrcValue, ICorDebugValue *pDstValue, CorEleme
 // exception inside the debuggee, not a failed HRESULT -- from
 // EvalWaiter::WaitEvalResult's perspective the eval genuinely completed,
 // just by throwing rather than returning normally, so it reports S_OK
-// either way) for certain non-primitive value-type element types; root
-// cause not chased further into CoreCLR/ICorDebug internals. Callers must
-// still verify the dereferenced result actually exposes
-// ICorDebugArrayValue before trusting it -- see the two call sites below.
+// either way) for any non-primitive value-type element type (confirmed
+// across DateOnly, Guid, TimeSpan, and a plain user-defined struct -- not
+// specific to one type). The thrown exception is a
+// System.ArgumentOutOfRangeException, and it isn't a type-loading issue:
+// forcing the element type to load first via
+// ICorDebugEval2::NewParameterizedObjectNoConstructor doesn't prevent it,
+// and asking NewParameterizedArray to construct an array type that
+// already has a live instance elsewhere in the process (built by normal,
+// non-func-eval program execution) fails identically. This looks like a
+// genuine limitation in NewParameterizedArray's own CoreCLR/mscordbi
+// implementation for non-primitive value-type array elements, not
+// something fixable from dncdbg's side -- no public dotnet/runtime issue
+// found describing it. Callers must still verify the dereferenced result
+// actually exposes ICorDebugArrayValue before trusting it -- see the two
+// call sites below.
 HRESULT DereferenceArrayEvalResult(ICorDebugValue *pValue, ICorDebugValue **ppOutputValue, BOOL *pIsNull)
 {
     *ppOutputValue = nullptr;

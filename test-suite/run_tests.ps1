@@ -36,6 +36,8 @@ $ALL_TEST_NAMES = @(
     "TestGeneric"
     "TestEvalArraysIndexers"
     "TestExtensionMethods"
+    "TestLinqLambda"
+    "TestObjectCreation"
     "TestBreakpointWithoutStop"
     "TestUnhandledExceptionStatic"
     "TestUnhandledExceptionInstance"

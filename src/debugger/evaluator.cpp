@@ -2357,8 +2357,55 @@ HRESULT Evaluator::ResolveIdentifiers(ICorDebugThread *pThread, FrameLevel frame
     }
     else if (pForcedThisValue != nullptr)
     {
-        return FollowFields(pThread, frameLevel, pForcedThisValue, ValueKind::Variable, identifiers,
-                            0, specifier, ppResultValue, resultSetterData);
+        const HRESULT fieldStatus = FollowFields(pThread, frameLevel, pForcedThisValue, ValueKind::Variable, identifiers,
+                                                 0, specifier, ppResultValue, resultSetterData);
+        if (SUCCEEDED(fieldStatus) || ppResultType == nullptr)
+        {
+            return fieldStatus;
+        }
+
+        // Field/member lookup against the forced "this" failed -- if the
+        // caller also accepts a type result (SizeOfExpression,
+        // ObjectCreationExpression), fall back to resolving these
+        // identifiers as a type name the same way the no-forced-this path
+        // below does, via the current frame's own declaring type. Needed
+        // for lambda-body evaluation (Where/Select/etc. with
+        // pForcedThisValue bound to the per-element value): a lambda body
+        // referencing a type (`new Guid(...)`, `sizeof(int)`) has no
+        // reason to search *the loop element's* fields for it, but until
+        // this fix that was the only thing ever tried here, so any type
+        // reference inside a lambda failed outright.
+        ToRelease<ICorDebugFrame> trFrame;
+        if (FAILED(GetFrameAt(pThread, frameLevel, m_sharedDebugInfo.get(), IsJustMyCode(), &trFrame)) || trFrame == nullptr)
+        {
+            return fieldStatus;
+        }
+
+        std::string displayTypeName;
+        std::string displayMethodName;
+        MetadataHelpers::GetDisplayTypeAndMethodName(trFrame, m_sharedDebugInfo.get(), displayTypeName, displayMethodName);
+
+        if (SUCCEEDED(FollowNestedFindType(pThread, displayTypeName, identifiers, ppResultType)))
+        {
+            return S_OK;
+        }
+
+        // FollowNestedFindType only covers types nested in the current
+        // frame's own declaring type (e.g. a local struct/record declared
+        // alongside it). A namespace-qualified BCL type (`System.Guid`)
+        // needs the same general, search-every-loaded-module lookup the
+        // no-forced-this path below reaches via MetadataHelpers::FindType
+        // once its own "this"/nested-class attempts are exhausted.
+        int nextIdentifierForType = 0;
+        ToRelease<ICorDebugType> trFoundType;
+        if (SUCCEEDED(MetadataHelpers::FindType(identifiers, nextIdentifierForType, pThread, nullptr, &trFoundType)) &&
+            nextIdentifierForType == static_cast<int>(identifiers.size()))
+        {
+            *ppResultType = trFoundType.Detach();
+            return S_OK;
+        }
+
+        return fieldStatus;
     }
 
     HRESULT Status = S_OK;
